@@ -1,3 +1,12 @@
+## Dùng thử trên Android với Render Free và Neon Free
+
+1. Tạo dự án miễn phí riêng ở https://console.neon.tech rồi chọn Connect và sao chép connection string PostgreSQL đầy đủ có SSL. Giữ kín thông tin này.
+2. [Triển khai Render Free](https://render.com/deploy?repo=https://github.com/htd030920077-art/liencode). Kiểm tra gói Free, nhập chuỗi Neon vào DATABASE_URL ở Render. Không đưa chuỗi vào GitHub hoặc chat. Chỉ chạy một instance.
+3. Khi Live, lấy địa chỉ HTTPS và xem LIENCODE_PASSWORD tự sinh trong Environment. Nhập vào app. Không dùng mật khẩu GitHub.
+4. Tạo dự án trống với giới hạn 1 lượt, chạy rồi mở lại app. Bấm +5 lượt rồi tiếp tục để thấy 2 tệp và 0 token. Đây là hai bước mẫu cố định, không có AI thật. Demo vô hiệu hóa cả API AI lẫn token GitHub.
+5. Render Free có thể ngủ sau 15 phút không có yêu cầu. Dữ liệu nằm trên Neon, lượt bị gián đoạn sẽ cần tiếp tục thủ công. Tuân thủ hạn mức miễn phí của cả hai, không nâng cấp nếu chưa muốn trả tiền. Khi cập nhật mã hãy dừng việc đang chạy trước khi triển khai lại thủ công.
+6. Chỉ khi muốn dùng API thật và chấp nhận phí riêng, đặt LIENCODE_DEMO=0, thêm khóa và model theo hướng dẫn dưới đây. Với Render giữ nguyên DATABASE_URL và REQUIRE_POSTGRES=1. Dùng dự án mới cho công việc thật.
+
 # LienCode 1.0 — Android + máy chủ điều phối AI
 
 Bản MVP một người dùng. Android là bảng điều khiển WebView riêng, máy chủ Python chạy công việc và giữ dữ liệu SQLite. Không cần để điện thoại sáng màn hình. Không có cơ chế đăng nhập nhiều tài khoản ChatGPT hoặc luân phiên tài khoản nhằm vượt hạn mức. Kết nối bằng một khóa API OpenAI hợp lệ; khi API giới hạn, hàng đợi chờ và thử lại có giới hạn. Khi hết ngân sách/hạn mức, hệ thống dừng.

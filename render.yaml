@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: liencode-demo
+    runtime: docker
+    plan: free
+    dockerfilePath: ./server/Dockerfile
+    dockerContext: ./server
+    autoDeployTrigger: "off"
+    healthCheckPath: /healthz
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: LIENCODE_PASSWORD
+        generateValue: true
+      - key: LIENCODE_DEMO
+        value: "1"
+      - key: REQUIRE_POSTGRES
+        value: "1"

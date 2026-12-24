@@ -1,4 +1,5 @@
 """LienCode: single-operator, durable coding queue. Python 3.11+, stdlib only."""
+from contextlib import contextmanager
 import os, json, sqlite3, time, threading, secrets, re, uuid, base64
 from pathlib import Path, PurePosixPath
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,26 +18,42 @@ MAX_FILES = 60
 LOCK = threading.RLock()
 WAKE = threading.Event()
 
+PG = os.getenv("DATABASE_URL","").strip()
+DEMO = os.getenv("LIENCODE_DEMO")=="1"
+if os.getenv("REQUIRE_POSTGRES")=="1" and not PG:
+    raise SystemExit("DATABASE_URL required")
+if DEMO:
+    OPENAI_KEY = GH_KEY = MODEL = ""
+
+@contextmanager
 def db():
+    if PG:
+        import psycopg
+        with psycopg.connect(PG, connect_timeout=12, sslmode="require") as c:
+            c.execute("CREATE TABLE IF NOT EXISTS liencode_projects (seq BIGSERIAL PRIMARY KEY,id TEXT UNIQUE NOT NULL,state TEXT NOT NULL)")
+            yield c
+        return
     DB.parent.mkdir(parents=True, exist_ok=True)
     c = sqlite3.connect(DB, timeout=20)
     c.execute("CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, state TEXT NOT NULL)")
-    return c
+    try:
+        with c: yield c
+    finally: c.close()
 
 def save(p):
     with LOCK, db() as c:
-        c.execute("INSERT INTO projects VALUES (?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state",
+        c.execute("INSERT INTO liencode_projects(id,state) VALUES (%s,%s) ON CONFLICT(id) DO UPDATE SET state=excluded.state" if PG else "INSERT INTO projects VALUES (?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state",
                   (p["id"], json.dumps(p, ensure_ascii=False)))
 
 def load(pid):
     with LOCK, db() as c:
-        r = c.execute("SELECT state FROM projects WHERE id=?", (pid,)).fetchone()
+        r = c.execute("SELECT state FROM liencode_projects WHERE id=%s" if PG else "SELECT state FROM projects WHERE id=?", (pid,)).fetchone()
     if not r: raise ValueError("Không tìm thấy dự án.")
     return json.loads(r[0])
 
 def all_projects():
     with LOCK, db() as c:
-        return [json.loads(x[0]) for x in c.execute("SELECT state FROM projects ORDER BY rowid DESC")]
+        return [json.loads(x[0]) for x in c.execute("SELECT state FROM liencode_projects ORDER BY seq DESC" if PG else "SELECT state FROM projects ORDER BY rowid DESC")]
 
 def log(p, text):
     p["logs"].append({"at":int(time.time()),"text":str(text)[:1000]})
@@ -50,6 +67,7 @@ def new_project(name, goal, steps, repo=""):
     p={"id":uuid.uuid4().hex,"name":name,"goal":goal,"limit":steps,"steps":0,"status":"ready",
        "files":{},"changes":[],"logs":[],"summary":"","next":"","repo":repo,"base":"","base_tree":"",
        "base_branch":"","blocked":[],"tokens":0,"retry_at":0,"failures":0,"published":[]}
+    if DEMO and repo: raise ValueError("Bản mô phỏng chỉ hỗ trợ dự án trống.")
     if repo: import_repo(p)
     log(p,"Đã tạo dự án và điểm lưu đầu tiên.")
     save(p)
@@ -109,6 +127,12 @@ def import_repo(p):
     log(p,f"Đã nhập {len(files)} tệp GitHub; bỏ qua {len(blocked)} tệp lớn/nhị phân/không được phép.")
 
 def ai_step(p):
+    if DEMO:
+        first = p["steps"]==0
+        return {"summary":"Mô phỏng tạo HTML" if first else "Mô phỏng thêm CSS",
+                "next":"Thêm màu nền" if first else "Đã kết thúc bài thử",
+                "done":not first, "files":[{"path":"index.html" if first else "style.css",
+                "content":'<link rel="stylesheet" href="style.css"><h1>LienCode demo</h1>' if first else "body {background: #dcfff4;}"}]},0
     if not MODEL: raise ValueError("Hãy cấu hình OPENAI_MODEL trên máy chủ.")
     system=("You are a coding worker. Advance exactly one useful milestone of the user's software project. "
             "Return ONLY a JSON object with keys summary (string), next (string), done (boolean), "
@@ -167,6 +191,13 @@ def run_one(pid, step_func=None):
             log(p,str(e) if isinstance(e,(RemoteError,ValueError)) else "Lỗi nội bộ; điểm lưu được giữ nguyên."); save(p)
 
 def worker():
+    while True:
+        try: process_queue()
+        except Exception as exc:
+            print("Worker retry:",type(exc).__name__,flush=True)
+            time.sleep(15)
+
+def process_queue():
     with LOCK:
         for p in all_projects():
             if p["status"]=="running" or p.get("inflight"):
@@ -174,9 +205,11 @@ def worker():
             if p["status"]=="publishing":
                 p["status"]="paused"; log(p,"Đồng bộ bị gián đoạn; kiểm tra nhánh GitHub trước khi thử lại."); save(p)
     while True:
-        ready=[p for p in all_projects() if p["status"] in ("queued","retry") and p["retry_at"]<=time.time()]
+        WAKE.clear()
+        jobs=[p for p in all_projects() if p["status"] in ("queued","retry")]
+        ready=[p for p in jobs if p["retry_at"]<=time.time()]
         if ready: run_one(ready[-1]["id"])
-        else: WAKE.wait(3); WAKE.clear()
+        else: WAKE.wait(max(1,min(p["retry_at"] for p in jobs)-time.time()) if jobs else None)
 
 def publish(p):
     if not p["repo"] or not p["base"]: raise ValueError("Dự án chưa nhập từ GitHub.")
@@ -205,6 +238,7 @@ class Handler(BaseHTTPRequestHandler):
             if not post and path in ("/","/app.js","/style.css"):
                 file=ROOT/"web"/({"/":"index.html","/app.js":"app.js","/style.css":"style.css"}[path])
                 return self.send_data(200,file.read_bytes(),{"/":"text/html","/app.js":"text/javascript","/style.css":"text/css"}[path]+"; charset=utf-8")
+            if path=="/healthz" and not post: return self.send_data(200,{"ok":True})
             if not self.auth(): return self.send_data(401,{"error":"Mật khẩu máy chủ không đúng."})
             data={}
             if post:
@@ -212,7 +246,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not 0<n<=250_000: raise ValueError("Yêu cầu quá lớn hoặc trống.")
                 data=json.loads(self.rfile.read(n))
                 if not isinstance(data,dict): raise ValueError("Yêu cầu không hợp lệ.")
-            if path=="/api/config" and not post: return self.send_data(200,{"ai":bool(OPENAI_KEY and MODEL),"model":MODEL,"github":bool(GH_KEY)})
+            if path=="/api/config" and not post: return self.send_data(200,{"ai":DEMO or bool(OPENAI_KEY and MODEL),"demo":DEMO,"model":"Mô phỏng · 0 API" if DEMO else MODEL,"github":bool(GH_KEY)})
             if path=="/api/projects":
                 if post:
                     p=new_project(str(data.get("name","")),str(data.get("goal","")),int(data.get("limit",6)),str(data.get("repo","")))
@@ -242,7 +276,7 @@ class Handler(BaseHTTPRequestHandler):
                     if p["status"] in ("queued","running","retry"):
                         p["status"]="paused"; log(p,"Tạm dừng; lượt đã gửi vẫn có thể hoàn tất.")
                 elif action=="start":
-                    if not OPENAI_KEY or not MODEL: raise ValueError("Chưa cấu hình OpenAI API trên máy chủ.")
+                    if not DEMO and (not OPENAI_KEY or not MODEL): raise ValueError("Chưa cấu hình OpenAI API trên máy chủ.")
                     if p["status"] in ("running","queued","retry","done") or p.get("inflight"): raise ValueError("Không thể bắt đầu ở trạng thái hiện tại.")
                     if p["steps"]>=p["limit"]: raise ValueError("Hãy tăng giới hạn lượt.")
                     if p["retry_at"]>time.time(): raise ValueError("Chưa đến thời điểm thử lại của API.")
@@ -258,6 +292,7 @@ class Handler(BaseHTTPRequestHandler):
 if __name__=="__main__":
     if len(PASSWORD)<16: raise SystemExit("Set LIENCODE_PASSWORD to at least 16 characters.")
     os.umask(0o077)
+    with db() as c: c.execute("SELECT 1")
     threading.Thread(target=worker,daemon=True).start()
     host=os.getenv("LIENCODE_HOST","127.0.0.1")
     port=int(os.getenv("PORT","8080"))

@@ -10,6 +10,8 @@ async function api(path,data){
 }
 async function connect(){
  config=await api("/config");sessionStorage.setItem("liencode_auth",key);
+ $("repo").disabled=!!config.demo;
+ $("demoNote").classList.toggle("hidden",!config.demo);
  $("apiStatus").textContent=config.ai?config.model:"Chưa cấu hình AI";
  $("apiDot").classList.toggle("ok",config.ai);$("ghStatus").textContent=config.github?"GitHub: có khóa":"GitHub: chưa cấu hình";
  show("login",false);show("workspace",true);show("logout",true);await refresh();
