@@ -1,3 +1,22 @@
+# LienCode · Đội 13 agent
+
+Chọn Dự án mới → OpenAI + 12 chuyên gia → 14 lượt. Demo cố định gồm 1 lượt phân công, 12 báo cáo và 1 lượt duyệt. Chế độ đơn giữ bài mẫu hai lượt. Dự án cũ tiếp tục chế độ cũ. Không chuyển dự án mô phỏng thành dự án dùng API thật.
+
+Ở chế độ thật, model OpenAI qua Responses API phân công 1–12 nhiệm vụ cần thiết và duyệt lại, có thể yêu cầu sửa. DeepSeek đảm nhiệm dữ liệu, API, logic và kiểm thử. Claude phụ trách kiến trúc, tích hợp, chất lượng và bảo vệ dữ liệu. Qwen phụ trách UX, giao diện, di động và tài liệu. Các vai trò dùng chung model của từng hãng, chạy tuần tự. Không chạy mã sinh ra. Lượt lỗi có thể vẫn tính phí và không nằm trong số token đã lưu. Giới hạn lượt không phải giới hạn tiền.
+
+## Bật API thật trên Render khi đã sẵn sàng chi trả
+
+Trong Environment của dịch vụ, đặt từng cặp khóa và ID model mà tài khoản được phép gọi. Không gửi khóa vào chat hoặc commit lên GitHub.
+
+| Hãng | Khóa | ID model |
+|---|---|---|
+| OpenAI | OPENAI_API_KEY | OPENAI_MODEL |
+| Claude | ANTHROPIC_API_KEY | ANTHROPIC_MODEL |
+| DeepSeek | DEEPSEEK_API_KEY | DEEPSEEK_MODEL |
+| Qwen (Alibaba Model Studio Singapore) | QWEN_API_KEY | QWEN_MODEL |
+
+Chọn model văn bản hỗ trợ API tương ứng và đầu ra JSON. Đặt LIENCODE_DEMO=0, lưu và triển khai lại. Giữ DATABASE_URL, LIENCODE_PASSWORD và REQUIRE_POSTGRES. Mở lại app và tạo dự án mới. Mỗi nhà cung cấp được phân công nhận toàn bộ tệp đã nhập, yêu cầu và lịch sử gần đây. Chỉ dùng mã được phép chia sẻ và loại bỏ bí mật trước khi nhập. Không cần GitHub token cho dự án trống. Chưa xác minh bằng khóa thật.
+
 ## Dùng thử trên Android với Render Free và Neon Free
 
 1. Tạo dự án miễn phí riêng ở https://console.neon.tech rồi chọn Connect và sao chép connection string PostgreSQL đầy đủ có SSL. Giữ kín thông tin này.

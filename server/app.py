@@ -1,5 +1,6 @@
 """LienCode: single-operator, durable coding queue. Python 3.11+, stdlib only."""
 from contextlib import contextmanager
+import team
 import os, json, sqlite3, time, threading, secrets, re, uuid, base64
 from pathlib import Path, PurePosixPath
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -59,7 +60,7 @@ def log(p, text):
     p["logs"].append({"at":int(time.time()),"text":str(text)[:1000]})
     p["logs"] = p["logs"][-150:]
 
-def new_project(name, goal, steps, repo=""):
+def new_project(name, goal, steps, repo="", use_team=False):
     name,goal,repo = name.strip(),goal.strip(),repo.strip()
     if not name or not goal or len(name)>100 or len(goal)>10000: raise ValueError("Tên hoặc yêu cầu không hợp lệ.")
     if not 1<=steps<=20: raise ValueError("Chọn từ 1 đến 20 lượt AI.")
@@ -67,6 +68,7 @@ def new_project(name, goal, steps, repo=""):
     p={"id":uuid.uuid4().hex,"name":name,"goal":goal,"limit":steps,"steps":0,"status":"ready",
        "files":{},"changes":[],"logs":[],"summary":"","next":"","repo":repo,"base":"","base_tree":"",
        "base_branch":"","blocked":[],"tokens":0,"retry_at":0,"failures":0,"published":[]}
+    if use_team: p["team"]=team.initial(DEMO)
     if DEMO and repo: raise ValueError("Bản mô phỏng chỉ hỗ trợ dự án trống.")
     if repo: import_repo(p)
     log(p,"Đã tạo dự án và điểm lưu đầu tiên.")
@@ -81,6 +83,9 @@ class RemoteError(Exception):
 def remote(url, key, method="GET", data=None, github=False):
     if not key: raise ValueError("Máy chủ chưa được cấu hình khóa API.")
     headers={"Authorization":"Bearer "+key,"Content-Type":"application/json","User-Agent":"LienCode/1.0"}
+    if url==team.URL["Claude"]:
+        del headers["Authorization"]
+        headers.update({"x-api-key":key,"anthropic-version":"2023-06-01"})
     if github: headers.update({"Accept":"application/vnd.github+json","X-GitHub-Api-Version":"2022-11-28"})
     try:
         with urlopen(Request(url,data=None if data is None else json.dumps(data).encode(),headers=headers,method=method),timeout=100) as r:
@@ -127,6 +132,7 @@ def import_repo(p):
     log(p,f"Đã nhập {len(files)} tệp GitHub; bỏ qua {len(blocked)} tệp lớn/nhị phân/không được phép.")
 
 def ai_step(p):
+    if "team" in p: return team.advance(p,DEMO,remote)
     if DEMO:
         first = p["steps"]==0
         return {"summary":"Mô phỏng tạo HTML" if first else "Mô phỏng thêm CSS",
@@ -178,7 +184,9 @@ def run_one(pid, step_func=None):
         out,tokens=(step_func or ai_step)(p)
         with LOCK:
             p=load(pid)
-            apply_step(p,out,tokens); p["inflight"]=False; save(p)
+            apply_step(p,out,tokens)
+            if "team" in p: p["team"]=out["team"]
+            p["inflight"]=False; save(p)
     except Exception as e:
         with LOCK:
             p=load(pid); p["inflight"]=False; p["failures"]+=1
@@ -246,12 +254,12 @@ class Handler(BaseHTTPRequestHandler):
                 if not 0<n<=250_000: raise ValueError("Yêu cầu quá lớn hoặc trống.")
                 data=json.loads(self.rfile.read(n))
                 if not isinstance(data,dict): raise ValueError("Yêu cầu không hợp lệ.")
-            if path=="/api/config" and not post: return self.send_data(200,{"ai":DEMO or bool(OPENAI_KEY and MODEL),"demo":DEMO,"model":"Mô phỏng · 0 API" if DEMO else MODEL,"github":bool(GH_KEY)})
+            if path=="/api/config" and not post: return self.send_data(200,{"team":team.metadata(DEMO),"ai":DEMO or bool(OPENAI_KEY and MODEL),"demo":DEMO,"model":"Mô phỏng · 0 API" if DEMO else MODEL,"github":bool(GH_KEY)})
             if path=="/api/projects":
                 if post:
-                    p=new_project(str(data.get("name","")),str(data.get("goal","")),int(data.get("limit",6)),str(data.get("repo","")))
+                    p=new_project(str(data.get("name","")),str(data.get("goal","")),int(data.get("limit",6)),str(data.get("repo","")),data.get("team") is True)
                     return self.send_data(201,p)
-                return self.send_data(200,[{k:v for k,v in p.items() if k not in ("files","blocked")} for p in all_projects()])
+                return self.send_data(200,[{k:v for k,v in p.items() if k not in ("files","blocked","team")} for p in all_projects()])
             m=re.fullmatch(r"/api/projects/([a-f0-9]{32})(?:/(start|pause|extend|publish))?",path)
             if not m: return self.send_data(404,{"error":"Không tìm thấy."})
             pid,action=m.groups()
@@ -276,6 +284,7 @@ class Handler(BaseHTTPRequestHandler):
                     if p["status"] in ("queued","running","retry"):
                         p["status"]="paused"; log(p,"Tạm dừng; lượt đã gửi vẫn có thể hoàn tất.")
                 elif action=="start":
+                    if "team" in p and not DEMO and not all(team.available().values()): raise ValueError("Thiếu cấu hình AI của nhóm.")
                     if not DEMO and (not OPENAI_KEY or not MODEL): raise ValueError("Chưa cấu hình OpenAI API trên máy chủ.")
                     if p["status"] in ("running","queued","retry","done") or p.get("inflight"): raise ValueError("Không thể bắt đầu ở trạng thái hiện tại.")
                     if p["steps"]>=p["limit"]: raise ValueError("Hãy tăng giới hạn lượt.")
