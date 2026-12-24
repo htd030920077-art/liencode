@@ -41,9 +41,9 @@ function render(p){
  $("stepCount").textContent=p.steps+" / "+p.limit;$("fileCount").textContent=Object.keys(p.files).length;$("tokenCount").textContent=p.tokens.toLocaleString("vi-VN");
  $("progress").style.width=Math.min(100,100*p.steps/p.limit)+"%";
  $("summary").textContent=p.summary||"Chưa chạy AI.";$("next").textContent=p.next||"Chưa có.";
- $("retryText").textContent=!isDemo(p)&&missing(p).length?"Thiếu API/model: "+missing(p).join(", "):p.retry_at>Date.now()/1000?"Có thể thử lại sau "+new Date(p.retry_at*1000).toLocaleString("vi-VN"):"";
+ $("retryText").textContent=!isDemo(p)&&paidBlocked(p)?"Dự án dùng nhà cung cấp trả phí đã bị khóa. Tạo dự án API miễn phí mới.":!isDemo(p)&&missing(p).length?"Thiếu API/model: "+missing(p).join(", "):p.retry_at>Date.now()/1000?"Có thể thử lại sau "+new Date(p.retry_at*1000).toLocaleString("vi-VN"):"";
  const active=["queued","running","retry","publishing"].includes(p.status)||p.inflight;
- $("start").disabled=(!isDemo(p)&&missing(p).length>0)||active||p.status==="done"||p.steps>=p.limit||p.retry_at>Date.now()/1000;
+ $("start").disabled=(!isDemo(p)&&(missing(p).length>0||paidBlocked(p)))||active||p.status==="done"||p.steps>=p.limit||p.retry_at>Date.now()/1000;
  $("pause").disabled=!["queued","running","retry"].includes(p.status);
  $("extend").disabled=active||!["limit","paused","error","ready"].includes(p.status)||p.limit>=100;
  $("publish").disabled=active||!p.repo||!p.changes.length||!config.github;
@@ -57,7 +57,7 @@ function render(p){
 function renderFile(){const contents=project?.files[$("files").value]??"Chưa có mã nguồn";if($("code").textContent!==contents)$("code").textContent=contents;}
 $("files").onchange=renderFile;
 async function action(name){if(!selected||busy||project?.id!==selected)return;
- if(name==="start"&&!isDemo(project)&&!confirm("Cho phép gửi yêu cầu, mã nguồn và báo cáo tới "+needed(project).join(", ")+"? API có thể tính phí. Xác nhận bắt đầu."))return;
+ if(name==="start"&&!isDemo(project)&&!confirm("Cho phép gửi yêu cầu, mã nguồn và báo cáo tới "+needed(project).join(", ")+"? "+(needed(project).every(n=>n==='OpenRouter')?'Chỉ model :free, không chuyển trả phí.':'API có thể tính phí.')+" Xác nhận bắt đầu."))return;
  busy=true;notice("Đang xử lý…");try{project=await api("/projects/"+selected+"/"+name,name==="start"&&!isDemo(project)?{authorize_api:true}:{});render(project);notice(name==="publish"?"Đã đăng nhánh GitHub.":"Đã lưu trạng thái.");}catch(e){notice(e.message,true);}finally{busy=false;await refresh();}}
 for(const name of ["start","pause","extend"])$(name).onclick=()=>action(name);
 $("publish").onclick=()=>{if(confirm("Đăng toàn bộ tệp đã thay đổi lên NHÁNH MỚI của kho "+project.repo+"? Hãy rà soát mã trước khi đăng."))action("publish");};
@@ -71,17 +71,22 @@ function row(parent,title,detail){
  const body=document.createElement('p');body.textContent=detail;box.append(head,body);$(parent).append(box);
 }
 
-const providers=['OpenAI','DeepSeek','Claude','Qwen'];
-const providerLinks={OpenAI:'https://platform.openai.com/api-keys',DeepSeek:'https://platform.deepseek.com/api_keys',Claude:'https://console.anthropic.com/settings/keys',Qwen:'https://modelstudio.console.alibabacloud.com/ap-southeast-1/settings/api-key'};
+const legacyProviders=['OpenAI','DeepSeek','Claude','Qwen'];
+const providers=[...legacyProviders,'OpenRouter'];
+const providerLinks={OpenAI:'https://platform.openai.com/api-keys',DeepSeek:'https://platform.deepseek.com/api_keys',Claude:'https://console.anthropic.com/settings/keys',Qwen:'https://modelstudio.console.alibabacloud.com/ap-southeast-1/settings/api-key',OpenRouter:'https://openrouter.ai/settings/keys'};
 function isDemo(p){return p.demo??p.team?.demo??config.demo;}
-function needed(p){return p.team?.version===2?[...new Set(Object.values(p.team.assignments))]:p.team?providers:['OpenAI'];}
+function needed(p){return p.team?.version===2?[...new Set(Object.values(p.team.assignments))]:p.team?legacyProviders:[p.provider||'OpenAI'];}
+function paidBlocked(p){return !config.team?.paid_allowed&&needed(p).some(n=>n!=='OpenRouter');}
 function missing(p){return needed(p).filter(n=>!config.connections[n]?.configured);}
 function renderProviders(){
- $('connectionSummary').textContent=providers.filter(n=>config.connections[n]?.configured).length+' / 4 nhà cung cấp đã nhập cấu hình';
+ $('connectionSummary').textContent=providers.filter(n=>config.connections[n]?.configured).length+' / '+providers.length+' nhà cung cấp đã nhập cấu hình';
  const n=$('provider').value,c=config.connections[n]||{};
  $('providerState').textContent=c.configured?'Đã lưu cấu hình · chưa kiểm tra hạn mức':'Chưa đủ khóa và model';
+ const free=n==='OpenRouter';
+ show('freePolicy',free||!config.team?.paid_allowed);
+ $('freePolicy').textContent=free?'Ưu tiên Qwen. Chỉ ID :free, giá tối đa 0 USD, không tự chuyển sang model trả phí. Tối đa 50 yêu cầu/ngày UTC cho LienCode.':'Khóa vẫn lưu được, nhưng máy chủ đang chặn gọi nhà cung cấp trả phí.';
  $('providerKey').placeholder=c.has_key?'Để trống để giữ khóa hiện có':'Nhập API Key';
- $('providerModel').value=c.model||'';
+ $('providerModel').value=c.model||(free?config.team.free_model:'');
  $('providerLink').href=providerLinks[n];$('removeProvider').disabled=!c.has_key;
 }
 $('toggleConnections').onclick=()=>{const open=$('connections').classList.contains('hidden');show('connections',open);$('toggleConnections').setAttribute('aria-expanded',String(open));if(open)renderProviders();};
@@ -106,20 +111,27 @@ function initAssignments(){
    const label=document.createElement('label');label.textContent=info[1];
    const choice=document.createElement('select');choice.dataset.position=position;
    for(const p of providers){const o=document.createElement('option');o.value=p;o.textContent=p;choice.append(o);}
-   choice.value=config.team.defaults[position];label.append(choice);target.append(label);
+   choice.value=$('runMode').value==='live'?config.team.free_defaults[position]:config.team.defaults[position];label.append(choice);target.append(label);
  }
 }
 function getAssignments(){return Object.fromEntries([...$('assignments').querySelectorAll('select')].map(x=>[x.dataset.position,x.value]));}
 $('assignAll').onclick=()=>{const val=$('allProvider').value;if(val)for(const x of $('assignments').querySelectorAll('select'))x.value=val;};
-$('restoreAssignments').onclick=()=>initAssignments();
+$('restoreAssignments').onclick=()=>{initAssignments();modeHint();};
 function modeHint(){
  const demo=$('runMode').value==='demo',group=$('mode').value==='team';
  show('assignPanel',group);$('repo').disabled=demo;
  if(demo)$('repo').value='';
- $('sharing').textContent=demo?(group?'Bài thử đầy đủ cần 21 lượt, không gọi API.':'Bài thử một agent cần 2 lượt.'):'Mỗi lượt có thể tính phí. Chọn AI đã kết nối cho từng chức vụ; dữ liệu mã nguồn được gửi đến các AI đã chọn.';
+ const onlyFree=!demo&&!config.team?.paid_allowed;
+ for(const x of $('assignments').querySelectorAll('select')){
+   if(onlyFree)x.value='OpenRouter';
+   x.disabled=onlyFree;
+ }
+ $('allProvider').disabled=onlyFree;$('assignAll').disabled=onlyFree;
+ $('sharing').textContent=demo?(group?'Bài thử đầy đủ cần 21 lượt, không gọi API.':'Bài thử một agent cần 2 lượt.'):onlyFree?'Chỉ OpenRouter :free; ưu tiên Qwen, 50 yêu cầu/ngày UTC. Các chức vụ vẫn khác nhau nhưng dùng cùng model. Mã nguồn gửi đến OpenRouter và hãng phục vụ model.':'OpenRouter mặc định; các nhà cung cấp khác có thể tính phí.';
+
 }
 $('mode').onchange=()=>{$('limit').value=$('mode').value==='team'?21:6;modeHint();};
-$('runMode').onchange=modeHint;
+$('runMode').onchange=()=>{initAssignments();modeHint();};
 function roster(){
  $('leader').textContent='Quản lý → 3 Tổ trưởng → 12 Nhân viên → Tôi';
  $('roster').replaceChildren();

@@ -1,5 +1,6 @@
 """LienCode: single-operator, durable coding queue. Python 3.11+, stdlib only."""
 from contextlib import contextmanager
+from datetime import datetime, timezone, timedelta
 import team, vault
 import os, json, sqlite3, time, threading, secrets, re, uuid, base64
 from pathlib import Path, PurePosixPath
@@ -16,6 +17,7 @@ OPENAI_KEY = os.getenv("OPENAI_API_KEY", "")
 GH_KEY = os.getenv("GITHUB_TOKEN", "")
 MAX_CHARS = 120_000
 MAX_FILES = 60
+FREE_DAILY_LIMIT = 50
 LOCK = threading.RLock()
 WAKE = threading.Event()
 
@@ -72,7 +74,7 @@ def load_vault():
         if row: team.STORED=vault.decrypt(row[0],config_secret())
 
 def provider_info():
-    return {n:{"configured":bool(k and m),"model":m,"has_key":bool(k),"stored":n in team.STORED}
+    return {n:{"configured":bool(k and m and (n!=team.FREE_PROVIDER or team.free_model(m))),"model":m,"has_key":bool(k),"stored":n in team.STORED}
             for n in team.NAMES for k,m in [team.settings(n)]}
 
 def save_provider(data):
@@ -90,6 +92,7 @@ def save_provider(data):
             newkey=vault.validate_key(key) if key else old
             if not newkey: raise ValueError("Nhập API key.")
             model=vault.validate_model(data.get("model"))
+            team.check_model(name,model)
             state[name]=[newkey,model]
         sealed=vault.encrypt(state,config_secret())
         with db() as c:
@@ -108,6 +111,12 @@ def new_project(name, goal, steps, repo="", use_team=False, demo=None, assignmen
        "base_branch":"","blocked":[],"tokens":0,"retry_at":0,"failures":0,"published":[]}
     demo=DEMO if demo is None else demo
     p["demo"]=demo
+    if not demo:
+        if use_team:
+            assignments=team.free_assignments() if assignments is None else assignments
+            team.check_allowed(team.validate_assignments(assignments).values())
+        else:
+            p["provider"]=team.FREE_PROVIDER
     if use_team: p["team"]=team.initial(demo,assignments)
     if demo and repo: raise ValueError("Bản mô phỏng chỉ hỗ trợ dự án trống.")
     if repo: import_repo(p)
@@ -120,8 +129,35 @@ class RemoteError(Exception):
         self.status,self.code,self.retry=status,code,retry
         super().__init__(f"Dịch vụ trả HTTP {status}" + (f" ({code})" if re.fullmatch(r"[a-zA-Z0-9_.-]{1,80}",code or "") else ""))
 
+def free_usage_day():
+    now=datetime.now(timezone.utc)
+    tomorrow=now.replace(hour=0,minute=0,second=0,microsecond=0)+timedelta(days=1)
+    return now.date().isoformat(),max(60,int((tomorrow-now).total_seconds())+1)
+
+def reserve_free_request():
+    # Durable shared cap across projects, counts attempts even when an API call fails.
+    day,retry=free_usage_day()
+    with LOCK,db() as c:
+        c.execute("CREATE TABLE IF NOT EXISTS liencode_free_usage (day TEXT PRIMARY KEY, calls INTEGER NOT NULL)")
+        q=("INSERT INTO liencode_free_usage(day,calls) VALUES (%s,1) " if PG else "INSERT INTO liencode_free_usage(day,calls) VALUES (?,1) ")
+        q+="ON CONFLICT(day) DO UPDATE SET calls=liencode_free_usage.calls+1 WHERE liencode_free_usage.calls<"+str(FREE_DAILY_LIMIT)+" RETURNING calls"
+        if not c.execute(q,(day,)).fetchone(): raise RemoteError(429,"free_daily_limit",retry)
+
+def required_providers(p):
+    return team.required(p["team"]) if "team" in p else {p.get("provider","OpenAI")}
+
 def remote(url, key, method="GET", data=None, github=False):
     if not key: raise ValueError("Máy chủ chưa được cấu hình khóa API.")
+    if url in team.URL.values():
+        name=next(n for n,u in team.URL.items() if u==url)
+        team.check_allowed({name})
+        if name==team.FREE_PROVIDER:
+            team.check_model(name,data.get("model") if isinstance(data,dict) else None)
+            # Enforce at the HTTP boundary as well as in the adapter.
+            guard={'allow_fallbacks':False,'max_price':{'prompt':0,'completion':0,'request':0,'image':0}}
+            if method!="POST" or data.get("provider")!=guard or any(x in data for x in ("models","route","tools","plugins")):
+                raise ValueError("OpenRouter: yêu cầu không đáp ứng chính sách miễn phí.")
+            reserve_free_request()
     headers={"Authorization":"Bearer "+key,"Content-Type":"application/json","User-Agent":"LienCode/1.0"}
     if url==team.URL["Claude"]:
         del headers["Authorization"]
@@ -173,6 +209,7 @@ def import_repo(p):
 
 def ai_step(p):
     demo=project_demo(p)
+    if not demo: team.check_allowed(required_providers(p))
     if "team" in p: return team.advance(p,demo,remote)
     if demo:
         first = p["steps"]==0
@@ -180,8 +217,6 @@ def ai_step(p):
                 "next":"Thêm màu nền" if first else "Đã kết thúc bài thử",
                 "done":not first, "files":[{"path":"index.html" if first else "style.css",
                 "content":'<link rel="stylesheet" href="style.css"><h1>LienCode demo</h1>' if first else "body {background: #dcfff4;}"}]},0
-    key,model=team.settings("OpenAI")
-    if not key or not model: raise ValueError("Hãy kết nối OpenAI trong mục Kết nối AI.")
     system=("You are a coding worker. Advance exactly one useful milestone of the user's software project. "
             "Return ONLY a JSON object with keys summary (string), next (string), done (boolean), "
             "files (array of objects path and content, complete UTF-8 text of changed files). "
@@ -190,6 +225,11 @@ def ai_step(p):
             "Do not delete files. Return no more than 8 changed files, and keep files small. "
             "Mark done only when the requested source work is actually complete; execution is not available.")
     context={k:p[k] for k in ("goal","summary","next","files","blocked","steps","limit")}
+    provider=p.get("provider","OpenAI")
+    if provider==team.FREE_PROVIDER:
+        return team.request(provider,system,context,remote)
+    key,model=team.settings("OpenAI")
+    if not key or not model: raise ValueError("Hãy kết nối OpenAI trong mục Kết nối AI.")
     result=remote("https://api.openai.com/v1/responses", key,"POST",
                   {"model":model,"instructions":system,"input":json.dumps(context,ensure_ascii=False),
                    "max_output_tokens":12000,"store":False})
@@ -235,10 +275,13 @@ def run_one(pid, step_func=None):
             if isinstance(e,RemoteError) and (e.status==429 or e.status>=500):
                 p["retry_at"]=int(time.time())+max(e.retry,60*2**p["failures"])
             if p["status"]!="paused":
-                if isinstance(e,RemoteError) and (e.status==429 and e.code not in ("insufficient_quota","billing_hard_limit_reached") or e.status>=500) and p["failures"]<4:
+                if isinstance(e,RemoteError) and e.code=="free_daily_limit":
+                    p["status"]="retry"; p["retry_at"]=int(time.time())+e.retry
+                    p["failures"]=0
+                elif isinstance(e,RemoteError) and (e.status==429 and e.code not in ("insufficient_quota","billing_hard_limit_reached") or e.status>=500) and p["failures"]<4:
                     p["status"]="retry"; p["retry_at"]=int(time.time())+max(e.retry,60*2**p["failures"])
                 else: p["status"]="error"
-            log(p,str(e) if isinstance(e,(RemoteError,ValueError)) else "Lỗi nội bộ; điểm lưu được giữ nguyên."); save(p)
+            log(p,"Đã dùng hết 50 lượt OpenRouter miễn phí trong ngày UTC; chờ sang ngày mới, giữ nguyên điểm lưu." if isinstance(e,RemoteError) and e.code=="free_daily_limit" else str(e) if isinstance(e,(RemoteError,ValueError)) else "Lỗi nội bộ; điểm lưu được giữ nguyên."); save(p)
 
 def worker():
     while True:
@@ -304,7 +347,7 @@ class Handler(BaseHTTPRequestHandler):
                     demo=data.get("demo",True)
                     if not isinstance(demo,bool): raise ValueError("Chế độ không hợp lệ.")
                     use_team=data.get("team") is True
-                    assignments=data.get("assignments",team.DEFAULTS) if use_team else None
+                    assignments=data.get("assignments",team.DEFAULTS if demo else team.free_assignments()) if use_team else None
                     p=new_project(str(data.get("name","")),str(data.get("goal","")),int(data.get("limit",6)),str(data.get("repo","")),use_team,demo,assignments)
                     return self.send_data(201,p)
                 return self.send_data(200,[{k:v for k,v in p.items() if k not in ("files","blocked","team")} for p in all_projects()])
@@ -333,7 +376,8 @@ class Handler(BaseHTTPRequestHandler):
                         p["status"]="paused"; log(p,"Tạm dừng; lượt đã gửi vẫn có thể hoàn tất.")
                 elif action=="start":
                     if not project_demo(p):
-                        required=team.required(p["team"]) if "team" in p else {"OpenAI"}
+                        required=required_providers(p)
+                        team.check_allowed(required)
                         missing=required-{k for k,v in team.available().items() if v}
                         if missing: raise ValueError("Chưa kết nối: "+", ".join(sorted(missing)))
                         if data.get("authorize_api") is not True: raise ValueError("Xác nhận sử dụng API thật và chi phí trước khi bắt đầu.")

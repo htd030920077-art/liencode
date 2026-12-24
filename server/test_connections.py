@@ -6,7 +6,7 @@ import app,team,vault
 class Connections(unittest.TestCase):
     def setUp(self):
         d=tempfile.TemporaryDirectory();self.addCleanup(d.cleanup)
-        for ctx in (patch.object(app,'DB',Path(d.name)/'demo.sqlite'),patch.object(app,'PG',''),patch.object(app,'PASSWORD','fixture-server-password-very-long'),patch.object(team,'STORED',{})):
+        for ctx in (patch.object(app,'DB',Path(d.name)/'demo.sqlite'),patch.object(app,'PG',''),patch.object(app,'PASSWORD','fixture-server-password-very-long'),patch.object(team,'STORED',{}),patch.object(team,'PAID_API_ALLOWED',True)):
             ctx.start();self.addCleanup(ctx.stop)
     def test_vault(self):
         secret='fixture-secret-not-for-network'
