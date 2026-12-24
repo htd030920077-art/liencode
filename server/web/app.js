@@ -37,7 +37,7 @@ async function refresh(){
 }
 function render(p){
  renderTeam(p);
- $("projectTitle").textContent=p.name;$("projectGoal").textContent=p.goal;$("status").textContent=p.status==="done"?(isDemo(p)?"Mô phỏng hoàn tất":p.team?.version===2?"Rà soát tĩnh xong":"AI báo xong"):(statuses[p.status]||p.status);
+ $("projectTitle").textContent=p.name;$("projectGoal").textContent=p.goal;$("status").textContent=p.status==="done"?(isDemo(p)?"Mô phỏng hoàn tất":p.team?.version===2?(p.team.audit?.verdict==="partial_reviewed"?"Rà soát một phần":"Rà soát tĩnh xong"):"AI báo xong"):(statuses[p.status]||p.status);
  $("stepCount").textContent=p.steps+" / "+p.limit;$("fileCount").textContent=Object.keys(p.files).length;$("tokenCount").textContent=p.tokens.toLocaleString("vi-VN");
  $("progress").style.width=Math.min(100,100*p.steps/p.limit)+"%";
  $("summary").textContent=p.summary||"Chưa chạy AI.";$("next").textContent=p.next||"Chưa có.";
@@ -87,7 +87,7 @@ function renderProviders(){
  show('groqConfirmation',groq);$('groqFreeConfirmed').checked=false;
  $('providerModel').readOnly=groq;
  show('freePolicy',free||!config.team?.paid_allowed);
- $('freePolicy').textContent=groq?'Qwen 3.8 27B · 100 lượt/ngày, 10 lượt/phút, 8.000 token/phút và 200.000 token/ngày (ngân sách dự phòng). Không có model dự phòng trả phí. Chỉ miễn phí khi tài khoản Groq vẫn ở gói Free.':free?'Ưu tiên Qwen. Chỉ ID :free, giá tối đa 0 USD, không tự chuyển sang model trả phí. Tối đa 50 yêu cầu/ngày UTC cho LienCode.':'Khóa vẫn lưu được, nhưng máy chủ đang chặn gọi nhà cung cấp trả phí.';
+ $('freePolicy').textContent=groq?'Qwen 3.8 27B · 100 lượt/ngày, 10 lượt/phút, 8.000 token/phút và 200.000 token/ngày (ước lượng trước, cập nhật theo token thực). Không có model dự phòng trả phí. Chỉ miễn phí khi tài khoản Groq vẫn ở gói Free.':free?'Ưu tiên Qwen. Chỉ ID :free, giá tối đa 0 USD, không tự chuyển sang model trả phí. Tối đa 50 yêu cầu/ngày UTC cho LienCode.':'Khóa vẫn lưu được, nhưng máy chủ đang chặn gọi nhà cung cấp trả phí.';
  $('providerKey').placeholder=c.has_key?'Để trống để giữ khóa hiện có':'Nhập API Key';
  $('providerModel').value=groq?config.team.groq_model:c.model||(free?config.team.free_model:'');
  $('providerLink').href=providerLinks[n];$('removeProvider').disabled=!c.has_key;
@@ -156,7 +156,7 @@ function renderTeam(p){
  const first=t.queue[0];
  if(v2){
     const pos=t.phase==='work'?first.role:['lead_plan','lead_review'].includes(t.phase)?'lead_'+t.group.group:['audit','done'].includes(t.phase)?'auditor':'manager';
-    const stage={plan:'Phân chia',manager_review:'Tổng hợp',lead_plan:'Giao nhiệm vụ',lead_review:'Duyệt tổ',work:'Thực hiện',audit:'Kiểm duyệt độc lập',done:'Rà soát tĩnh xong'};
+    const stage={plan:'Phân chia',manager_review:'Tổng hợp',lead_plan:'Giao nhiệm vụ',lead_review:'Duyệt tổ',work:'Thực hiện',audit:'Kiểm duyệt độc lập',done:t.audit?.verdict==='partial_reviewed'?'Rà soát một phần':'Rà soát tĩnh xong'};
     $('assignment').textContent=config.team.positions[pos][1]+' · '+t.assignments[pos]+' · '+stage[t.phase];
     $('taskText').textContent=first?.task||t.group?.task||p.next||'Chờ bắt đầu';
  } else {
@@ -170,7 +170,9 @@ function renderTeam(p){
  for(const item of [...t.history].reverse())row('reports',item.provider+' · '+item.label+' · '+item.tokens+' token',item.summary);
  show('auditPanel',Boolean(t.audit));$('audit').replaceChildren();
  if(t.audit){
-   row('audit',t.audit.verdict==='needs_fixes'?'TRẢ LẠI QUẢN LÝ':'Rà soát tĩnh xong',t.demo?'Kết quả mô phỏng.':'Chưa xác nhận chất lượng thực tế; cần chạy kiểm thử.');
+   const verdicts={needs_fixes:'TRẢ LẠI QUẢN LÝ',in_progress:'Đang rà soát từng phần',partial_reviewed:'Chỉ rà soát một phần',static_reviewed:'Rà soát tĩnh xong'};
+   row('audit',verdicts[t.audit.verdict]||'Rà soát',t.demo?'Kết quả mô phỏng.':'Chưa xác nhận chất lượng thực tế; cần chạy kiểm thử.');
+   if(t.audit.coverage){const c=t.audit.coverage;row('audit','Phạm vi mã đã đọc',c.reviewed.length+'/'+c.total+' tệp đầy đủ · '+c.remaining.length+' tệp chờ · '+c.partial.length+' tệp chỉ đọc trích đoạn'+(c.partial.length?' ('+c.partial.join(', ')+')':''));}
    const names={pass:'Đạt tĩnh',fail:'Không đạt',untested:'Chưa thử',na:'Không áp dụng'};
    for(const [k,v] of Object.entries(t.audit.checks))row('audit',config.audit_checks[k],names[v]||v);
    for(const f of t.audit.findings)row('audit',f.severity.toUpperCase()+' · '+f.path,f.evidence+' | Sửa: '+f.fix+' | Kiểm thử: '+f.test);

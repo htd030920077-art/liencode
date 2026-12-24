@@ -170,12 +170,29 @@ def reserve_groq_request(amount):
         if calls>=team.GROQ_RPM or tokens+amount>team.GROQ_TPM:
             raise RemoteError(429,"groq_minute_limit",61)
         c.execute("INSERT INTO liencode_groq_usage(day,at,tokens) VALUES ("+",".join([ph]*3)+")",(day,now,amount))
+    return day,now
+
+def reconcile_groq_usage(reservation,result):
+    # Failed/unknown usage stays reserved. Successful response reports the
+    # actual input+output token count; use it for future local quota decisions.
+    if not reservation or not isinstance(result,dict): return
+    usage=result.get("usage") or {}
+    actual=usage.get("total_tokens") if isinstance(usage,dict) else None
+    if type(actual)!=int or actual<=0: return
+    ph="%s" if PG else "?"
+    try:
+        with LOCK,db() as c:
+            c.execute("UPDATE liencode_groq_usage SET tokens="+ph+" WHERE day="+ph+" AND at="+ph,(actual,*reservation))
+    except Exception:
+        # Keep the original conservative reservation; don't discard valid code.
+        print("Groq usage reconciliation deferred",flush=True)
 
 def required_providers(p):
     return team.required(p["team"]) if "team" in p else {p.get("provider","OpenAI")}
 
 def remote(url, key, method="GET", data=None, github=False):
     if not key: raise ValueError("Máy chủ chưa được cấu hình khóa API.")
+    groq_reservation=None
     if url in team.URL.values():
         name=next(n for n,u in team.URL.items() if u==url)
         team.check_allowed({name})
@@ -191,7 +208,7 @@ def remote(url, key, method="GET", data=None, github=False):
             # Groq offers no per-request zero-price ceiling; never use another key.
             if method!="POST" or key!=team.settings(name)[0] or not key.startswith("gsk_"):
                 raise ValueError("Groq: chưa có khóa Free đã xác nhận.")
-            reserve_groq_request(team.groq_reservation(data))
+            groq_reservation=reserve_groq_request(team.groq_reservation(data))
     headers={"Authorization":"Bearer "+key,"Content-Type":"application/json","User-Agent":"LienCode/1.0"}
     if url==team.URL["Claude"]:
         del headers["Authorization"]
@@ -199,13 +216,15 @@ def remote(url, key, method="GET", data=None, github=False):
     if github: headers.update({"Accept":"application/vnd.github+json","X-GitHub-Api-Version":"2022-11-28"})
     try:
         with urlopen(Request(url,data=None if data is None else json.dumps(data).encode(),headers=headers,method=method),timeout=100) as r:
-            return json.loads(r.read(8_000_000))
+            result=json.loads(r.read(8_000_000))
+            reconcile_groq_usage(groq_reservation,result)
+            return result
     except HTTPError as e:
         try: code=json.loads(e.read(100_000)).get("error",{}).get("code") or ""
         except Exception: code=""
         try: retry=max(60,int(e.headers.get("Retry-After","300")))
         except ValueError: retry=300
-        raise RemoteError(e.code,code if code in ("insufficient_quota","billing_hard_limit_reached","rate_limit_exceeded","AllocationQuota.FreeTierOnly") else "",retry) from None
+        raise RemoteError(e.code,code if code in ("insufficient_quota","billing_hard_limit_reached","rate_limit_exceeded","AllocationQuota.FreeTierOnly","json_validate_failed","context_length_exceeded","invalid_request_error") else "",retry) from None
     except (URLError, TimeoutError): raise RemoteError(503) from None
 
 def gh(p, path="", data=None, method="GET"):
@@ -261,6 +280,7 @@ def ai_step(p):
     context={k:p[k] for k in ("goal","summary","next","files","blocked","steps","limit")}
     provider=p.get("provider","OpenAI")
     if provider in team.FREE_PROVIDERS:
+        if provider==team.GROQ_PROVIDER: context.update(_phase='solo',_retry=p.get('failures',0))
         return team.request(provider,system,context,remote)
     key,model=team.settings("OpenAI")
     if not key or not model: raise ValueError("Hãy kết nối OpenAI trong mục Kết nối AI.")
@@ -305,19 +325,24 @@ def run_one(pid, step_func=None):
             p["inflight"]=False; save(p)
     except Exception as e:
         with LOCK:
-            p=load(pid); p["inflight"]=False; p["failures"]+=1
-            if isinstance(e,RemoteError) and (e.status==429 or e.status>=500):
-                p["retry_at"]=int(time.time())+max(e.retry,60*2**p["failures"])
+            p=load(pid); p["inflight"]=False
+            quota_wait=isinstance(e,RemoteError) and e.code in ("free_daily_limit","groq_daily_limit","groq_minute_limit")
+            if not quota_wait: p["failures"]+=1
+            retryable_output=isinstance(e,team.GroqOutputError) or (isinstance(e,RemoteError) and e.code in ("json_validate_failed","context_length_exceeded"))
+            retryable_remote=isinstance(e,RemoteError) and (e.status==429 and e.code not in ("insufficient_quota","billing_hard_limit_reached") or e.status>=500)
             if p["status"]!="paused":
-                if isinstance(e,RemoteError) and e.code in ("free_daily_limit","groq_daily_limit","groq_minute_limit"):
+                if quota_wait:
                     p["status"]="retry"; p["retry_at"]=int(time.time())+e.retry
-                    p["failures"]=0
-                elif isinstance(e,RemoteError) and (e.status==429 and e.code not in ("insufficient_quota","billing_hard_limit_reached") or e.status>=500) and p["failures"]<4:
-                    p["status"]="retry"; p["retry_at"]=int(time.time())+max(e.retry,60*2**p["failures"])
-                else: p["status"]="error"
+                elif (retryable_output or retryable_remote) and p["failures"]<4:
+                    p["status"]="retry"; p["retry_at"]=int(time.time())+max(getattr(e,"retry",61),60*2**p["failures"])
+                else:
+                    p["status"]="error";p["retry_at"]=0
+            else: p["retry_at"]=0
             messages={"free_daily_limit":"Đã hết 50 lượt OpenRouter trong ngày UTC; chờ sang ngày mới, giữ nguyên điểm lưu.",
                       "groq_daily_limit":"Đã hết ngân sách Groq Free ngày UTC; chờ sang ngày mới, giữ nguyên điểm lưu.",
-                      "groq_minute_limit":"Chạm ngân sách mỗi phút Groq Free; tự chờ rồi tiếp tục, giữ nguyên điểm lưu."}
+                      "groq_minute_limit":"Chạm ngân sách mỗi phút Groq Free; tự chờ rồi tiếp tục, giữ nguyên điểm lưu.",
+                      "json_validate_failed":"Groq chưa tạo được JSON hợp lệ; tự thử lại có giới hạn, giữ nguyên điểm lưu.",
+                      "context_length_exceeded":"Groq báo ngữ cảnh quá lớn; sẽ thử lại với ít mã hơn."}
             log(p,messages.get(e.code,str(e)) if isinstance(e,RemoteError) else str(e) if isinstance(e,ValueError) else "Lỗi nội bộ; điểm lưu được giữ nguyên."); save(p)
 
 def worker():

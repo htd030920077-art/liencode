@@ -61,11 +61,105 @@ class GroqFree(unittest.TestCase):
                 with self.assertRaises(ValueError):app.remote(team.URL['Groq'],self.key,'POST',payload)
             with self.assertRaises(ValueError):app.remote(team.URL['Groq'],'gsk_other','POST',p)
             network.assert_not_called()
-    def test_large_project_rejected_before_network(self):
+    @staticmethod
+    def response(obj,tokens=15):
+        return {'choices':[{'finish_reason':'stop','message':{'content':json.dumps(obj)}}],'usage':{'total_tokens':tokens}}
+    def test_existing_database_checkpoint_fits_scope(self):
+        self.connect()
+        files={'database/init.sql':'CREATE TABLE products (id INT);\n'*100,
+               'database/schema.json':'{"table":"users"}'*140}
+        context={'goal':'Build a personalized shop','files':files,'blocked':[],
+                 'task':'Implement auth and products API using database schema.',
+                 'history':[{'summary':'Thiết kế cấu trúc dữ liệu và phân chia công việc '*20}]*3,
+                 '_phase':'work','_position':'api'}
+        with patch.object(app,'remote',return_value=self.response({'summary':'ok','files':[],'remaining_task':''})) as mock:
+            result,_=team.request('Groq','Return JSON.',context,app.remote)
+        payload=mock.call_args.args[3]
+        sent=json.loads(payload['messages'][1]['content'])
+        self.assertEqual(sent['files'],files)
+        self.assertLessEqual(team.groq_reservation(payload),8000)
+        self.assertEqual(context['files'],files)
+        self.assertEqual(set(result['_liencode_scope']['included']),set(files))
+    def test_large_project_scope_and_no_blind_overwrite(self):
+        self.connect()
+        source={'huge.js':'x'*20000,'api.py':'print("api")'}
+        context={'files':source,'task':'Improve API','_phase':'work'}
+        with patch.object(app,'remote',return_value=self.response({'summary':'new module','files':[{'path':'new.py','content':'print(1)'}]})) as remote:
+            result,_=team.request('Groq','Return JSON.',context,app.remote)
+        sent=json.loads(remote.call_args.args[3]['messages'][1]['content'])
+        self.assertEqual(sent['files'],{'api.py':source['api.py']})
+        self.assertIn('huge.js',sent['source_scope']['omitted_paths'])
+        self.assertIn('huge.js',result['_liencode_scope']['omitted'])
+        self.assertEqual(context['files'],source)
+        with patch.object(app,'remote',return_value=self.response({'summary':'unsafe update','files':[{'path':'huge.js','content':'truncated'}]})):
+            with self.assertRaises(team.GroqOutputError):team.request('Groq','Return JSON.',context,app.remote)
+    def test_huge_goal_blocked_before_network(self):
         self.connect()
         with patch.object(app,'remote') as remote:
-            with self.assertRaisesRegex(ValueError,'ngân sách'):team.request('Groq','test',{'files':{'x':'x'*8000}},remote)
+            with self.assertRaises(ValueError):team.request('Groq','Return JSON.',{'goal':'ẹ'*20000,'files':{}},app.remote)
             remote.assert_not_called()
+    def test_success_reconciles_actual_token_usage(self):
+        self.connect()
+        payload=self.payload()
+        reserved=team.groq_reservation(payload)
+        with patch.object(app,'urlopen',return_value=io.BytesIO(json.dumps(self.response({'summary':'ok'},101)).encode())):
+            app.remote(team.URL['Groq'],self.key,'POST',payload)
+        with app.db() as c:
+            self.assertEqual(c.execute('SELECT tokens FROM liencode_groq_usage').fetchone()[0],101)
+        self.assertGreater(reserved,101)
+    def test_partial_worker_continues_same_role_and_keeps_files(self):
+        self.connect()
+        p=app.new_project('Team','Build shop',30,use_team=True,demo=False)
+        p['team'].update(phase='work',group={'group':'backend','task':'Backend'},queue=[{'role':'api','task':'Build auth and products'},{'role':'logic','task':'Business logic'}])
+        p.update(status='queued',steps=3,files={'database/init.sql':'CREATE TABLE users(id INT);'})
+        app.save(p)
+        out={'summary':'Auth done','files':[{'path':'api/auth.py','content':'AUTH = True'}],'remaining_task':'Implement products route'}
+        with patch.object(app,'remote',return_value=self.response(out)):app.run_one(p['id'])
+        p=app.load(p['id'])
+        self.assertEqual(p['steps'],4)
+        self.assertEqual(p['team']['queue'][0],{'role':'api','task':'Implement products route'})
+        self.assertIn('database/init.sql',p['files'])
+        self.assertIn('api/auth.py',p['files'])
+    def test_audit_scans_multiple_batches(self):
+        self.connect()
+        p=app.new_project('Audit','Build',21,use_team=True,demo=False)
+        p['team']['phase']='audit'
+        p.update(status='queued',files={'a.py':'# a\n'*1200,'b.py':'# b\n'*1200});app.save(p)
+        result={'summary':'reviewed this batch','checks':{k:('untested' if k=='runtime' else 'pass') for k in team.AUDIT_CHECKS},'findings':[]}
+        for i in range(2):
+            with patch.object(app,'remote',return_value=self.response(result)):app.run_one(p['id'])
+            p=app.load(p['id'])
+            if i==0:
+                self.assertEqual(p['team']['audit']['verdict'],'in_progress')
+                self.assertEqual(len(p['team']['audit']['coverage']['remaining']),1)
+                self.assertEqual(p['status'],'queued')
+        self.assertEqual(p['status'],'done')
+        self.assertEqual(p['team']['audit']['verdict'],'static_reviewed')
+        self.assertEqual(set(p['team']['audit']['coverage']['reviewed']),{'a.py','b.py'})
+    def test_oversized_audit_is_never_full_pass(self):
+        self.connect()
+        p=app.new_project('Audit','Build',21,use_team=True,demo=False)
+        p['team']['phase']='audit';p.update(status='queued',files={'huge.py':'x'*20000});app.save(p)
+        result={'summary':'reviewed excerpt','checks':{k:('untested' if k=='runtime' else 'pass') for k in team.AUDIT_CHECKS},'findings':[]}
+        with patch.object(app,'remote',return_value=self.response(result)):app.run_one(p['id'])
+        p=app.load(p['id'])
+        self.assertEqual(p['team']['audit']['verdict'],'partial_reviewed')
+        self.assertEqual(p['team']['audit']['coverage']['partial'],['huge.py'])
+        self.assertNotIn('pass',p['team']['audit']['checks'].values())
+    def test_retry_failures_not_reset_by_local_wait(self):
+        p=app.new_project('Solo','Build',3,demo=False);p.update(status='queued',failures=2);app.save(p)
+        def wait(p):raise app.RemoteError(429,'groq_minute_limit',61)
+        app.run_one(p['id'],wait)
+        p=app.load(p['id'])
+        self.assertEqual(p['failures'],2)
+        p.update(status='queued',retry_at=0);app.save(p)
+        def malformed(p):raise team.GroqOutputError('bad output')
+        app.run_one(p['id'],malformed)
+        p=app.load(p['id'])
+        self.assertEqual((p['status'],p['failures']),('retry',3))
+        p.update(status='queued',retry_at=0);app.save(p)
+        app.run_one(p['id'],malformed)
+        self.assertEqual(app.load(p['id'])['status'],'error')
     def test_quota_daily_attempts_and_token_cap(self):
         self.connect()
         p=self.payload()
@@ -125,4 +219,4 @@ class GroqFree(unittest.TestCase):
         with patch.object(app,'remote',return_value={'choices':[{'finish_reason':'length','message':{'content':'{"files": []}'}}]}):
             app.run_one(p['id'])
         p=app.load(p['id'])
-        self.assertEqual((p['status'],p['steps'],p['files']),('error',1,{'x.txt':'original'}))
+        self.assertEqual((p['status'],p['steps'],p['files']),('retry',1,{'x.txt':'original'}))
