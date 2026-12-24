@@ -1,1 +1,61 @@
-# liencode
+# LienCode 1.0 — Android + máy chủ điều phối AI
+
+Bản MVP một người dùng. Android là bảng điều khiển WebView riêng, máy chủ Python chạy công việc và giữ dữ liệu SQLite. Không cần để điện thoại sáng màn hình. Không có cơ chế đăng nhập nhiều tài khoản ChatGPT hoặc luân phiên tài khoản nhằm vượt hạn mức. Kết nối bằng một khóa API OpenAI hợp lệ; khi API giới hạn, hàng đợi chờ và thử lại có giới hạn. Khi hết ngân sách/hạn mức, hệ thống dừng.
+
+## 1. Cài máy chủ để dùng app Android
+
+Cần VPS Linux hoặc máy chủ luôn bật, Docker + Docker Compose, tên miền trỏ DNS A/AAAA đến máy chủ và mở TCP 80/443. Caddy lấy chứng chỉ HTTPS. Không công khai máy chủ Python trực tiếp qua HTTP.
+
+1. Giải nén source. Trong thư mục có `compose.yaml`, chạy:
+   ```sh
+   cp .env.example .env
+   chmod 600 .env
+   python3 -c 'import secrets;print(secrets.token_urlsafe(32))'
+   ```
+2. Mở file `.env`, nhập:
+   - `LIENCODE_DOMAIN`: tên miền thật (không có https://).
+   - `LIENCODE_PASSWORD`: mật khẩu dài ngẫu nhiên đã tạo. Không gửi mật khẩu vào chat hoặc GitHub.
+   - `OPENAI_API_KEY`: khóa từ https://platform.openai.com/api-keys . Cấu hình thanh toán/hạn mức trên nền tảng API; gói ChatGPT Plus không phải tín dụng API.
+   - `OPENAI_MODEL`: tên model thuộc dự án API của bạn, có hỗ trợ Responses API. Xem model hiện có tại https://platform.openai.com/docs/models.
+   - `GITHUB_TOKEN`: fine-grained PAT tại https://github.com/settings/personal-access-tokens/new ; chọn đúng kho, quyền Contents: Read and write, Metadata: Read. Không cần quyền Workflows hoặc quản trị kho. Kho phải có ít nhất 1 commit.
+3. Chạy `docker compose up -d --build`. Kiểm tra `docker compose logs --tail=60`.
+4. Mở https://tên-miền trên trình duyệt. Nếu máy chủ đã hoạt động, cài APK Android, nhập cùng địa chỉ HTTPS vào nút Máy chủ. Nhập mật khẩu LienCode ở màn hình đăng nhập (không phải mật khẩu ChatGPT).
+5. Duy trì VPS đang chạy. Sao lưu volume `liencode_data` định kỳ khi dịch vụ đã dừng hoặc bằng công cụ backup SQLite. Không chạy nhiều bản worker cùng một database. Khóa API nằm ở môi trường máy chủ, không nằm trong APK.
+
+Nếu chưa có VPS / tên miền, có thể thử web UI trên máy tính cục bộ: 
+```sh
+cd server
+export LIENCODE_PASSWORD='replace-this-local-test-password'
+export OPENAI_API_KEY='YOUR_KEY'
+export OPENAI_MODEL='YOUR_RESPONSES_MODEL'
+export GITHUB_TOKEN='YOUR_REPO_TOKEN'
+python3 app.py
+```
+Mở http://127.0.0.1:8080 trên chính máy tính. Android chỉ nhận HTTPS và không truy cập localhost của máy tính.
+
+## 2. Dùng hệ thống
+
+- Tạo dự án, nêu cụ thể yêu cầu. Nếu muốn chỉnh kho GitHub có sẵn, nhập owner/repo ngay khi tạo. Để trống kho thì AI tạo mã mới và có thể xuất checkpoint JSON, nhưng không đăng GitHub từ dự án chưa kết nối.
+- Chọn 1–20 lượt ban đầu. Mỗi lượt gọi API một lần và áp dụng tối đa 8 tệp văn bản đầy đủ.
+- Bắt đầu. Máy chủ lưu mã, tóm tắt, bước tiếp theo, nhật ký và số token do lượt thành công báo cáo; lượt sau nhận lại các dữ liệu đó. Thanh tiến độ là số lượt đã dùng, không phải phần trăm dự án hoàn thành.
+- Tạm dừng tránh gửi lượt mới; yêu cầu đang gửi có thể hoàn thành. Sau mất kết nối, điện thoại đăng nhập lại vẫn thấy dữ liệu trên máy chủ. Sau khi máy chủ khởi động lại giữa một lượt, dự án chuyển sang tạm dừng để tránh lặp bất ngờ.
+- Nếu hết nhịp tạo mã, tăng 5 lượt và tiếp tục. Tổng tối đa 100 lượt/dự án. HTTP 429 tạm thời hoặc lỗi máy chủ từ xa thử lại tối đa 3 lần với thời gian chờ, lỗi thiếu quota dừng để xử lý billing. Chi phí phát sinh tùy API; token trong ứng dụng chỉ là thống kê lượt đã lưu, không phải hóa đơn hoặc giới hạn USD cứng.
+- Duyệt mã nguồn và xuất checkpoint JSON (có thể chứa mã riêng; bảo quản an toàn). Nếu AI ghi nhận xong, đó chỉ là nhận định của AI, không phải kết quả kiểm thử. Mã có thể cần sửa.
+- Nhấn Đăng nhánh GitHub khi đã rà soát mã và dự án không chạy. App sẽ hỏi xác nhận, tạo commit dựa trên snapshot ban đầu rồi tạo nhánh mới `liencode/...`. Không ghi vào main/master, không force push, không tự tạo PR, không triển khai. Để hợp nhất, kiểm tra diff, thử nghiệm rồi tạo PR trên GitHub.
+- App nhập tối đa 60 tệp / 120.000 ký tự (từng tệp tối đa 30.000); tệp lớn, nhị phân, executable, symlink, .github, .env và tên tệp khóa nhạy cảm bị bỏ qua. Không được ghi đè các path bị bỏ qua, không có xóa tệp. Dự án lớn nên chia thành repository/phần nhỏ. Kho riêng cần được phép gửi nội dung cho AI. Các bí mật với tên tệp bất thường vẫn có thể tồn tại trong mã; phải rà soát kho trước khi nhập.
+
+## 3. Xây dựng Android
+
+Android 8.0+ (API 26), target API 35, không SDK bên thứ ba. APK phát hành kèm là bản ký phát triển, không có chữ ký Play Store. Cài file APK từ nguồn tin cậy; điện thoại có thể yêu cầu quyền cài ứng dụng không rõ nguồn. 
+- Android Studio: mở thư mục `android`, đồng bộ Gradle và Build APK.
+- Hoặc đưa source vào repo của bạn, bật GitHub Actions, chạy workflow Build Android APK và tải artifact. Workflow chưa được chạy thực tế.
+- Hoặc dùng `android/build-apk.sh` với JDK, Android SDK build tools, android.jar và keystore do bạn tự quản lý. Không kèm private keystore; APK bản dựng mới ký khác có thể cần gỡ bản cũ trước khi cài, cấu hình cục bộ mất nhưng SQLite máy chủ không mất.
+
+## 4. Kiểm tra và giới hạn
+
+`cd server && python3 -m unittest -v test_app`
+- Unit tests: checkpoint, giới hạn lượt, delay 429, quota, path traversal, pause in-flight, GitHub tạo nhánh mock, xác thực HTTP.
+- Không có thông tin tài khoản thật, không gọi API trả phí hoặc viết mã vào GitHub thật trong kiểm thử.
+- MVP không chạy shell hoặc mã do AI tạo, không kiểm thử tự động ứng dụng được tạo, không cài dependencies, không đăng nhập ChatGPT Free/Plus, không có hệ thống nhiều người dùng. Không đảm bảo AI hoàn thành mọi yêu cầu.
+- Không có auto-scaling, số liệu ngân sách tiền chính xác, tải lên checkpoint để khôi phục, thông báo push hoặc triển khai server tự động. Bảo mật hệ thống phù hợp demo cá nhân: HTTPS, mật khẩu ngẫu nhiên, không expose HTTP; cần bổ sung auth/rate limit/giám sát trước dùng công khai.
+- APK kèm theo đã biên dịch thành công bằng Android build tools 35.0.0 và được apksigner xác minh v2/v3. Chưa chạy trên điện thoại/emulator thật. Kiểm thử giao diện bằng Chromium chưa chạy được trong môi trường tạo bản này vì không có trình duyệt khả dụng. Mã JavaScript đã qua node --check.

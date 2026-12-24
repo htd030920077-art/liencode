@@ -1,0 +1,10 @@
+.env
+*.sqlite
+*.sqlite-*
+__pycache__/
+.gradle/
+build/
+local.properties
+*.jks
+*.apk
+server/data/

@@ -1,0 +1,23 @@
+services:
+  liencode:
+    build: ./server
+    env_file: .env
+    restart: unless-stopped
+    volumes:
+      - liencode_data:/data
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    environment:
+      LIENCODE_DOMAIN: ${LIENCODE_DOMAIN}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+volumes:
+  liencode_data:
+  caddy_data:
+  caddy_config:

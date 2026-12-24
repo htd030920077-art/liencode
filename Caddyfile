@@ -1,0 +1,3 @@
+{$LIENCODE_DOMAIN} {
+    reverse_proxy liencode:8080
+}
