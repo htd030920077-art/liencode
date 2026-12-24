@@ -80,6 +80,30 @@ class GroqFree(unittest.TestCase):
         self.assertLessEqual(team.groq_reservation(payload),8000)
         self.assertEqual(context['files'],files)
         self.assertEqual(set(result['_liencode_scope']['included']),set(files))
+    def test_strict_schema_is_server_owned_and_reserved(self):
+        self.connect()
+        context={'goal':'Build','files':{},'_phase':'work'}
+        out={'summary':'ok','files':[{'path':'module.py','content':'print(1)'}],'remaining_task':''}
+        with patch.object(app,'remote',return_value=self.response(out)) as mock:
+            team.request('Groq','Return JSON.',context,app.remote)
+        payload=mock.call_args.args[3]
+        fmt=payload['response_format']
+        self.assertEqual(fmt['type'],'json_schema')
+        self.assertTrue(fmt['json_schema']['strict'])
+        self.assertEqual(set(fmt['json_schema']['schema']['required']),{'summary','files','remaining_task'})
+        self.assertGreater(team.groq_schema_budget(fmt),0)
+        self.assertLessEqual(team.groq_reservation(payload),8000)
+        payload['response_format']={'type':'json_schema','json_schema':{'name':'arbitrary','strict':True,'schema':{}}}
+        with self.assertRaises(ValueError):team.groq_reservation(payload)
+    def test_all_strict_schemas_require_every_object_field(self):
+        def check(schema):
+            if schema.get('type')=='object':
+                self.assertFalse(schema['additionalProperties'])
+                self.assertEqual(set(schema['required']),set(schema['properties']))
+                for part in schema['properties'].values():check(part)
+            elif schema.get('type')=='array':check(schema['items'])
+        for phase in team.GROQ_SCHEMA_PHASES:
+            check(team.groq_format(phase)['json_schema']['schema'])
     def test_large_project_scope_and_no_blind_overwrite(self):
         self.connect()
         source={'huge.js':'x'*20000,'api.py':'print("api")'}

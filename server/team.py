@@ -122,7 +122,7 @@ def groq_context(system,context):
         context['blocked_more']=len(blocked)-30
     system+=' Source scope: files contains complete editable files only. source_scope lists omitted files and optional read-only excerpts. Never overwrite or recreate an existing path not fully included; use new small modules, respect existing interfaces. Do not infer unseen implementation or claim full coverage. '
     if mode=='work':
-        system+=' Do one small useful logical increment, preferably 1 or 2 complete small files. Keep total code short enough for output budget. If assigned task needs more work, include remaining_task as a concise next instruction (max 1200 chars); use an empty string when this task is done. Do not claim all work completed if partial. '
+        system+=' Implement only the FIRST small logical increment of the task in 1 or 2 complete small files, not all requested modules at once. Prefer around 150 lines or fewer total. Do not write long explanations inside code; use remaining_task for everything not done. Keep valid JSON and complete files. If assigned task needs more work, include remaining_task as a concise next instruction (max 1200 chars); use an empty string when this task is done. Do not claim all work completed if partial. '
     if mode=='audit':
         system+=' Review ONLY the files/excerpts included this turn. Mark unknown checks untested, no findings based on omitted files. '
     if mode=='solo':
@@ -178,15 +178,48 @@ def groq_context(system,context):
     coverage={'included':included,'omitted':omitted,'partial':partial}
     return system,context,coverage
 
+def groq_format(phase):
+    # Qwen 3.8 supports strict structured output. All object fields required;
+    # schema generated solely by the server, never passed through from repo text.
+    text={'type':'string'}
+    def obj(**fields):
+        return {'type':'object','properties':fields,'required':list(fields),'additionalProperties':False}
+    def arr(items): return {'type':'array','items':items}
+    def enum(values): return {'type':'string','enum':list(values)}
+    files=arr(obj(path=text,content=text))
+    if phase in ('plan','manager_review'):
+        schema=obj(summary=text,groups=arr(obj(group=enum(GROUPS),task=text)))
+    elif phase in ('lead_plan','lead_review'):
+        schema=obj(summary=text,tasks=arr(obj(role=enum(ROLES),task=text)))
+    elif phase=='work':
+        schema=obj(summary=text,files=files,remaining_task=text)
+    elif phase=='audit':
+        schema=obj(summary=text,checks=obj(**{k:enum(('pass','fail','untested','na')) for k in AUDIT_CHECKS}),
+                   findings=arr(obj(severity=enum(('critical','high','medium','low')),path=text,evidence=text,fix=text,test=text)))
+    elif phase=='solo':
+        schema=obj(summary=text,next=text,done={'type':'boolean'},files=files)
+    else:
+        return {'type':'json_object'}
+    return {'type':'json_schema','json_schema':{'name':'liencode_'+phase,'strict':True,'schema':schema}}
+
+GROQ_SCHEMA_PHASES=('plan','manager_review','lead_plan','lead_review','work','audit','solo')
+
+def groq_schema_budget(fmt):
+    # Strict response schema is also context; reserve an approximate margin.
+    if fmt=={'type':'json_object'}: return 0
+    if fmt not in [groq_format(p) for p in GROQ_SCHEMA_PHASES]:
+        raise ValueError('Groq: cấu trúc JSON không được phép.')
+    return (len(json.dumps(fmt,separators=(',',':')).encode('utf-8'))+1)//2+128
+
 def groq_reservation(payload):
     allowed={'model','messages','max_completion_tokens','response_format','reasoning_effort'}
     if not isinstance(payload,dict) or set(payload)!=allowed:
         raise ValueError('Groq: yêu cầu không đáp ứng chính sách Free.')
     check_model(GROQ_PROVIDER,payload['model'])
     n=payload['max_completion_tokens']
-    if type(n)!=int or not 1<=n<=GROQ_MAX_OUTPUT or payload['response_format']!={'type':'json_object'} or payload['reasoning_effort']!='none':
+    if type(n)!=int or not 1<=n<=GROQ_MAX_OUTPUT or payload['reasoning_effort']!='none':
         raise ValueError('Groq: cấu hình phản hồi không hợp lệ.')
-    amount=groq_prompt_budget(payload['messages'])+n
+    amount=groq_prompt_budget(payload['messages'])+groq_schema_budget(payload['response_format'])+n
     if amount>GROQ_TPM:
         raise ValueError('Groq Free: mã và yêu cầu vượt ngân sách token mỗi phút. Hãy chia dự án nhỏ hơn; điểm lưu không mất.')
     return amount
@@ -214,12 +247,13 @@ def request(name,system,context,remote):
         payload['provider']={'allow_fallbacks':False,'max_price':{'prompt':0,'completion':0,'request':0,'image':0}}
     if name==GROQ_PROVIDER:
         payload.pop('max_tokens',None)
-        amount=groq_prompt_budget(payload['messages'])
+        fmt=groq_format(groq_phase)
+        amount=groq_prompt_budget(payload['messages'])+groq_schema_budget(fmt)
         output_target={'plan':1400,'manager_review':1600,'lead_plan':1600,'lead_review':1800,'audit':2600}.get(groq_phase,GROQ_MAX_OUTPUT)
         maximum=min(output_target,GROQ_TPM-amount)
         if maximum<GROQ_MIN_OUTPUT:
             raise ValueError('Groq Free: không đủ ngân sách cho mã hiện tại. Chia dự án nhỏ hơn; giữ nguyên điểm lưu.')
-        payload.update(max_completion_tokens=maximum,response_format={'type':'json_object'},reasoning_effort='none')
+        payload.update(max_completion_tokens=maximum,response_format=fmt,reasoning_effort='none')
         groq_reservation(payload)
     r=remote(URL[name],key,'POST',payload)
     usage=r.get('usage') or {}

@@ -334,7 +334,9 @@ def run_one(pid, step_func=None):
                 if quota_wait:
                     p["status"]="retry"; p["retry_at"]=int(time.time())+e.retry
                 elif (retryable_output or retryable_remote) and p["failures"]<4:
-                    p["status"]="retry"; p["retry_at"]=int(time.time())+max(getattr(e,"retry",61),60*2**p["failures"])
+                    p["status"]="retry"
+                    delay=61*p["failures"] if retryable_output else max(getattr(e,"retry",61),60*2**p["failures"])
+                    p["retry_at"]=int(time.time())+delay
                 else:
                     p["status"]="error";p["retry_at"]=0
             else: p["retry_at"]=0
@@ -355,6 +357,10 @@ def worker():
 def process_queue():
     with LOCK:
         for p in all_projects():
+            if p["status"]=="paused" and p.get("retry_at",0)>time.time() and len(p.get("logs",[]))>=2:
+                previous=p["logs"][-2]["text"]
+                if previous.startswith(("Groq chưa tạo được JSON hợp lệ","Groq chưa trả xong JSON","Groq trả JSON không hợp lệ","Groq đề xuất ghi đè tệp chưa đọc đầy đủ","Groq báo ngữ cảnh quá lớn")):
+                    p["retry_at"]=0;save(p)
             if p["status"]=="running" or p.get("inflight"):
                 p["inflight"]=False; p["status"]="paused"; log(p,"Máy chủ khởi động lại giữa lượt; hãy tiếp tục thủ công."); save(p)
             if p["status"]=="publishing":
@@ -435,7 +441,10 @@ class Handler(BaseHTTPRequestHandler):
                 if p["status"]=="publishing": raise ValueError("Đang đồng bộ GitHub.")
                 if action=="pause":
                     if p["status"] in ("queued","running","retry"):
-                        p["status"]="paused"; log(p,"Tạm dừng; lượt đã gửi vẫn có thể hoàn tất.")
+                        p["status"]="paused"
+                        if p.get("logs") and p["logs"][-1]["text"].startswith(("Groq chưa tạo được JSON hợp lệ","Groq chưa trả xong JSON","Groq trả JSON không hợp lệ","Groq đề xuất ghi đè tệp chưa đọc đầy đủ","Groq báo ngữ cảnh quá lớn")):
+                            p["retry_at"]=0
+                        log(p,"Tạm dừng; lượt đã gửi vẫn có thể hoàn tất.")
                 elif action=="start":
                     if not project_demo(p):
                         required=required_providers(p)
