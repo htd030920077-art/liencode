@@ -1,3 +1,19 @@
+# LienCode · 17 agent và Kết nối AI
+
+Dự án mới có 1 Quản lý, 3 Tổ trưởng, 12 nhân viên và 1 AI độc lập tên "Tôi". Quản lý giao việc cho các tổ. Tổ trưởng phân công từng nhân viên của tổ, xem lại mã và trả việc nếu cần. Sau khi tổng hợp, "Tôi" thực hiện rà soát tĩnh độc lập theo tám nhóm tiêu chí, trả danh sách lỗi có mức độ, tệp, bằng chứng, hướng sửa và test hồi quy. Có lỗi thì quay lại Quản lý. Không có trình chạy ứng dụng tạo ra, vì vậy kiểm thử runtime luôn là chưa thử.
+
+## Kết nối API trong ứng dụng
+
+1. Đăng nhập LienCode, mở **Kết nối AI → Quản lý API**. Chọn OpenAI, Claude, DeepSeek hoặc Qwen, mở đường dẫn console chính thức. Tạo khóa bằng tài khoản của bạn theo quy trình của nhà cung cấp. Chọn một model văn bản hỗ trợ JSON, có quyền sử dụng.
+2. Nhập API Key và ID model vào LienCode. Lưu không gửi yêu cầu đến nhà cung cấp. Các khóa được mã hóa (Fernet, PBKDF2) lưu trong bảng riêng, không đưa vào lịch sử dự án, không trả lại API hoặc xuất ra GitHub. Khóa mã hóa lấy từ LIENCODE_VAULT_KEY nếu có, nếu không dùng mật khẩu máy chủ; phải giữ nguyên bí mật mã hóa khi thay đổi cấu hình hoặc cần nhập lại khóa. Nên đặt LIENCODE_VAULT_KEY riêng khi triển khai mới. Không đưa mật khẩu hoặc token lên GitHub.
+3. Dự án mới: chọn nhóm 17 agent, chọn mô phỏng hoặc API thật. Mục Phân công chức vụ cho phép chọn một hãng cho mỗi chức vụ hoặc gán tất cả cho cùng một hãng. Các vị trí Quản lý và Tôi mặc định OpenAI. Mô phỏng đầy đủ 21 lượt (trưởng nhóm phân công, mỗi tổ giao việc + 4 nhân viên + duyệt, Quản lý tổng hợp + Tôi kiểm duyệt). Dự án cũ giữ quy trình cũ.
+4. Trước khi bắt đầu API thật, ứng dụng yêu cầu xác nhận gửi mã/yêu cầu cho những nhà cung cấp đã chọn và chi phí có thể phát sinh. Nếu hết hạn mức, hệ thống dừng hoặc đợi theo giới hạn của nhà cung cấp; không tự đổi hãng hoặc tài khoản. Giới hạn lượt là số lượt đã lưu, không phải giới hạn tiền. Mã thật chỉ được gửi khi chạy dự án API thật.
+5. Gỡ hoặc thay khóa sau khi dừng các dự án đang hoạt động. Cấu hình chỉ dùng cho một người vận hành có mật khẩu máy chủ. Gói Free Render/Neon vẫn có hạn mức, không bảo đảm 24/7.
+
+Kiểm thử: python3 -m unittest -v test_app test_demo test_team test_connections. Chưa kiểm thử API với khóa thực.
+
+## Tài liệu các phiên bản cũ
+
 # LienCode · Đội 13 agent
 
 Chọn Dự án mới → OpenAI + 12 chuyên gia → 14 lượt. Demo cố định gồm 1 lượt phân công, 12 báo cáo và 1 lượt duyệt. Chế độ đơn giữ bài mẫu hai lượt. Dự án cũ tiếp tục chế độ cũ. Không chuyển dự án mô phỏng thành dự án dùng API thật.

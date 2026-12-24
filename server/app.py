@@ -1,6 +1,6 @@
 """LienCode: single-operator, durable coding queue. Python 3.11+, stdlib only."""
 from contextlib import contextmanager
-import team
+import team, vault
 import os, json, sqlite3, time, threading, secrets, re, uuid, base64
 from pathlib import Path, PurePosixPath
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,8 +23,7 @@ PG = os.getenv("DATABASE_URL","").strip()
 DEMO = os.getenv("LIENCODE_DEMO")=="1"
 if os.getenv("REQUIRE_POSTGRES")=="1" and not PG:
     raise SystemExit("DATABASE_URL required")
-if DEMO:
-    OPENAI_KEY = GH_KEY = MODEL = ""
+
 
 @contextmanager
 def db():
@@ -60,16 +59,57 @@ def log(p, text):
     p["logs"].append({"at":int(time.time()),"text":str(text)[:1000]})
     p["logs"] = p["logs"][-150:]
 
-def new_project(name, goal, steps, repo="", use_team=False):
+def project_demo(p):
+    return p.get("demo",p.get("team",{}).get("demo",DEMO))
+
+def config_secret():
+    return os.getenv("LIENCODE_VAULT_KEY") or PASSWORD
+
+def load_vault():
+    with LOCK,db() as c:
+        c.execute("CREATE TABLE IF NOT EXISTS liencode_settings (id TEXT PRIMARY KEY, sealed TEXT NOT NULL)")
+        row=c.execute("SELECT sealed FROM liencode_settings WHERE id='providers'").fetchone()
+        if row: team.STORED=vault.decrypt(row[0],config_secret())
+
+def provider_info():
+    return {n:{"configured":bool(k and m),"model":m,"has_key":bool(k),"stored":n in team.STORED}
+            for n in team.NAMES for k,m in [team.settings(n)]}
+
+def save_provider(data):
+    name=data.get("provider")
+    if name not in team.NAMES: raise ValueError("Nhà cung cấp không hợp lệ.")
+    with LOCK:
+        if any(p["status"] in ("queued","running","retry","publishing") or p.get("inflight") for p in all_projects()):
+            raise ValueError("Tạm dừng các dự án đang chạy trước khi đổi cấu hình.")
+        state=dict(team.STORED)
+        if data.get("remove") is True:
+            state[name]=["",""]
+        else:
+            old,_=team.settings(name)
+            key=data.get("key","")
+            newkey=vault.validate_key(key) if key else old
+            if not newkey: raise ValueError("Nhập API key.")
+            model=vault.validate_model(data.get("model"))
+            state[name]=[newkey,model]
+        sealed=vault.encrypt(state,config_secret())
+        with db() as c:
+            c.execute("CREATE TABLE IF NOT EXISTS liencode_settings (id TEXT PRIMARY KEY, sealed TEXT NOT NULL)")
+            c.execute("INSERT INTO liencode_settings(id,sealed) VALUES (%s,%s) ON CONFLICT(id) DO UPDATE SET sealed=excluded.sealed" if PG else "INSERT INTO liencode_settings(id,sealed) VALUES (?,?) ON CONFLICT(id) DO UPDATE SET sealed=excluded.sealed",("providers",sealed))
+        team.STORED=state
+        return provider_info()
+
+def new_project(name, goal, steps, repo="", use_team=False, demo=None, assignments=None):
     name,goal,repo = name.strip(),goal.strip(),repo.strip()
     if not name or not goal or len(name)>100 or len(goal)>10000: raise ValueError("Tên hoặc yêu cầu không hợp lệ.")
-    if not 1<=steps<=20: raise ValueError("Chọn từ 1 đến 20 lượt AI.")
+    if not 1<=steps<=30: raise ValueError("Chọn từ 1 đến 30 lượt AI.")
     if repo and not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+",repo): raise ValueError("GitHub dùng dạng owner/repo.")
     p={"id":uuid.uuid4().hex,"name":name,"goal":goal,"limit":steps,"steps":0,"status":"ready",
        "files":{},"changes":[],"logs":[],"summary":"","next":"","repo":repo,"base":"","base_tree":"",
        "base_branch":"","blocked":[],"tokens":0,"retry_at":0,"failures":0,"published":[]}
-    if use_team: p["team"]=team.initial(DEMO)
-    if DEMO and repo: raise ValueError("Bản mô phỏng chỉ hỗ trợ dự án trống.")
+    demo=DEMO if demo is None else demo
+    p["demo"]=demo
+    if use_team: p["team"]=team.initial(demo,assignments)
+    if demo and repo: raise ValueError("Bản mô phỏng chỉ hỗ trợ dự án trống.")
     if repo: import_repo(p)
     log(p,"Đã tạo dự án và điểm lưu đầu tiên.")
     save(p)
@@ -95,7 +135,7 @@ def remote(url, key, method="GET", data=None, github=False):
         except Exception: code=""
         try: retry=max(60,int(e.headers.get("Retry-After","300")))
         except ValueError: retry=300
-        raise RemoteError(e.code,code,retry) from None
+        raise RemoteError(e.code,code if code in ("insufficient_quota","billing_hard_limit_reached","rate_limit_exceeded","AllocationQuota.FreeTierOnly") else "",retry) from None
     except (URLError, TimeoutError): raise RemoteError(503) from None
 
 def gh(p, path="", data=None, method="GET"):
@@ -132,14 +172,16 @@ def import_repo(p):
     log(p,f"Đã nhập {len(files)} tệp GitHub; bỏ qua {len(blocked)} tệp lớn/nhị phân/không được phép.")
 
 def ai_step(p):
-    if "team" in p: return team.advance(p,DEMO,remote)
-    if DEMO:
+    demo=project_demo(p)
+    if "team" in p: return team.advance(p,demo,remote)
+    if demo:
         first = p["steps"]==0
         return {"summary":"Mô phỏng tạo HTML" if first else "Mô phỏng thêm CSS",
                 "next":"Thêm màu nền" if first else "Đã kết thúc bài thử",
                 "done":not first, "files":[{"path":"index.html" if first else "style.css",
                 "content":'<link rel="stylesheet" href="style.css"><h1>LienCode demo</h1>' if first else "body {background: #dcfff4;}"}]},0
-    if not MODEL: raise ValueError("Hãy cấu hình OPENAI_MODEL trên máy chủ.")
+    key,model=team.settings("OpenAI")
+    if not key or not model: raise ValueError("Hãy kết nối OpenAI trong mục Kết nối AI.")
     system=("You are a coding worker. Advance exactly one useful milestone of the user's software project. "
             "Return ONLY a JSON object with keys summary (string), next (string), done (boolean), "
             "files (array of objects path and content, complete UTF-8 text of changed files). "
@@ -148,8 +190,8 @@ def ai_step(p):
             "Do not delete files. Return no more than 8 changed files, and keep files small. "
             "Mark done only when the requested source work is actually complete; execution is not available.")
     context={k:p[k] for k in ("goal","summary","next","files","blocked","steps","limit")}
-    result=remote("https://api.openai.com/v1/responses", OPENAI_KEY,"POST",
-                  {"model":MODEL,"instructions":system,"input":json.dumps(context,ensure_ascii=False),
+    result=remote("https://api.openai.com/v1/responses", key,"POST",
+                  {"model":model,"instructions":system,"input":json.dumps(context,ensure_ascii=False),
                    "max_output_tokens":12000,"store":False})
     if result.get("status")!="completed": raise ValueError("AI trả kết quả chưa hoàn chỉnh; không ghi đè tệp.")
     raw="".join(c.get("text","") for o in result.get("output",[]) if o.get("type")=="message" for c in o.get("content",[]) if c.get("type")=="output_text")
@@ -254,10 +296,16 @@ class Handler(BaseHTTPRequestHandler):
                 if not 0<n<=250_000: raise ValueError("Yêu cầu quá lớn hoặc trống.")
                 data=json.loads(self.rfile.read(n))
                 if not isinstance(data,dict): raise ValueError("Yêu cầu không hợp lệ.")
-            if path=="/api/config" and not post: return self.send_data(200,{"team":team.metadata(DEMO),"ai":DEMO or bool(OPENAI_KEY and MODEL),"demo":DEMO,"model":"Mô phỏng · 0 API" if DEMO else MODEL,"github":bool(GH_KEY)})
+            if path=="/api/config" and not post: return self.send_data(200,{"team":team.metadata(DEMO),"ai":True,"demo":DEMO,"model":"Chọn chế độ từng dự án","github":bool(GH_KEY),"connections":provider_info(),"audit_checks":team.AUDIT_CHECKS})
+            if path=="/api/providers":
+                return self.send_data(200,save_provider(data) if post else provider_info())
             if path=="/api/projects":
                 if post:
-                    p=new_project(str(data.get("name","")),str(data.get("goal","")),int(data.get("limit",6)),str(data.get("repo","")),data.get("team") is True)
+                    demo=data.get("demo",True)
+                    if not isinstance(demo,bool): raise ValueError("Chế độ không hợp lệ.")
+                    use_team=data.get("team") is True
+                    assignments=data.get("assignments",team.DEFAULTS) if use_team else None
+                    p=new_project(str(data.get("name","")),str(data.get("goal","")),int(data.get("limit",6)),str(data.get("repo","")),use_team,demo,assignments)
                     return self.send_data(201,p)
                 return self.send_data(200,[{k:v for k,v in p.items() if k not in ("files","blocked","team")} for p in all_projects()])
             m=re.fullmatch(r"/api/projects/([a-f0-9]{32})(?:/(start|pause|extend|publish))?",path)
@@ -284,8 +332,11 @@ class Handler(BaseHTTPRequestHandler):
                     if p["status"] in ("queued","running","retry"):
                         p["status"]="paused"; log(p,"Tạm dừng; lượt đã gửi vẫn có thể hoàn tất.")
                 elif action=="start":
-                    if "team" in p and not DEMO and not all(team.available().values()): raise ValueError("Thiếu cấu hình AI của nhóm.")
-                    if not DEMO and (not OPENAI_KEY or not MODEL): raise ValueError("Chưa cấu hình OpenAI API trên máy chủ.")
+                    if not project_demo(p):
+                        required=team.required(p["team"]) if "team" in p else {"OpenAI"}
+                        missing=required-{k for k,v in team.available().items() if v}
+                        if missing: raise ValueError("Chưa kết nối: "+", ".join(sorted(missing)))
+                        if data.get("authorize_api") is not True: raise ValueError("Xác nhận sử dụng API thật và chi phí trước khi bắt đầu.")
                     if p["status"] in ("running","queued","retry","done") or p.get("inflight"): raise ValueError("Không thể bắt đầu ở trạng thái hiện tại.")
                     if p["steps"]>=p["limit"]: raise ValueError("Hãy tăng giới hạn lượt.")
                     if p["retry_at"]>time.time(): raise ValueError("Chưa đến thời điểm thử lại của API.")
@@ -301,7 +352,7 @@ class Handler(BaseHTTPRequestHandler):
 if __name__=="__main__":
     if len(PASSWORD)<16: raise SystemExit("Set LIENCODE_PASSWORD to at least 16 characters.")
     os.umask(0o077)
-    with db() as c: c.execute("SELECT 1")
+    load_vault()
     threading.Thread(target=worker,daemon=True).start()
     host=os.getenv("LIENCODE_HOST","127.0.0.1")
     port=int(os.getenv("PORT","8080"))
