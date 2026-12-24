@@ -1,0 +1,128 @@
+"""Groq Free tests. All network calls are mocked or explicitly blocked."""
+import io, json, os, tempfile, unittest
+from pathlib import Path
+from unittest.mock import patch
+import app, team
+
+class GroqFree(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for ctx in (patch.object(app,'DB',Path(tmp.name)/'test.sqlite'),
+                    patch.object(app,'PG',''),patch.object(app,'PASSWORD','local-test-password-123456'),
+                    patch.object(team,'STORED',{}),patch.object(team,'PAID_API_ALLOWED',False),
+                    patch.dict(os.environ,{'GROQ_API_KEY':'','GROQ_FREE_PLAN_CONFIRMED':'0'})):
+            ctx.start(); self.addCleanup(ctx.stop)
+        self.key='gsk_fixture_not_real_api_key'
+    def connect(self):
+        return app.save_provider(dict(provider='Groq',model=team.GROQ_MODEL,key=self.key,free_confirmed=True))
+    def payload(self):
+        return dict(model=team.GROQ_MODEL,messages=[dict(role='system',content='Return JSON.'),dict(role='user',content='{}')],
+                    max_completion_tokens=1024,response_format={'type':'json_object'},reasoning_effort='none')
+    def test_require_free_confirmation_exact_model_and_prefix(self):
+        for override in ({'free_confirmed':False},{'model':'qwen/other'},{'key':'fixture-incorrect-key'}):
+            data=dict(provider='Groq',model=team.GROQ_MODEL,key=self.key,free_confirmed=True);data.update(override)
+            with self.assertRaises(ValueError): app.save_provider(data)
+        self.assertNotIn('Groq',team.STORED)
+        self.assertTrue(self.connect()['Groq']['configured'])
+    def test_keys_encrypted_and_other_providers_preserved(self):
+        app.save_provider(dict(provider='OpenRouter',model=team.FREE_MODEL,key='fixture-openrouter'))
+        result=self.connect()
+        self.assertTrue(result['OpenRouter']['configured'])
+        self.assertNotIn(self.key,str(result))
+        with app.db() as c:
+            sealed=c.execute("SELECT sealed FROM liencode_settings").fetchone()[0]
+        self.assertNotIn(self.key,sealed)
+        team.STORED={}
+        app.load_vault()
+        self.assertEqual(team.settings('Groq'),(self.key,team.GROQ_MODEL))
+    def test_environment_requires_free_confirmation(self):
+        with patch.dict(os.environ,{'GROQ_API_KEY':self.key,'GROQ_MODEL':team.GROQ_MODEL}):
+            self.assertFalse(team.available()['Groq'])
+            with patch.dict(os.environ,{'GROQ_FREE_PLAN_CONFIRMED':'1'}):
+                self.assertTrue(team.available()['Groq'])
+    def test_adapter_uses_qwen_json_only(self):
+        self.connect()
+        good={'choices':[{'finish_reason':'stop','message':{'content':'{"summary":"ok"}'}}],'usage':{'total_tokens':15}}
+        with patch.object(app,'remote',return_value=good) as remote:
+            self.assertEqual(team.request('Groq','test',{},app.remote),({'summary':'ok'},15))
+        url,key,method,payload=remote.call_args.args
+        self.assertEqual((url,key,method),(team.URL['Groq'],self.key,'POST'))
+        self.assertEqual(payload['model'],team.GROQ_MODEL)
+        self.assertEqual(payload['response_format'],{'type':'json_object'})
+        self.assertEqual(payload['reasoning_effort'],'none')
+        self.assertLessEqual(team.groq_reservation(payload),team.GROQ_TPM)
+    def test_http_boundary_blocks_unconfirmed_key_other_model_and_extra_fields(self):
+        p=self.payload()
+        with patch.object(app,'urlopen') as network:
+            with self.assertRaises(ValueError):app.remote(team.URL['Groq'],self.key,'POST',p)
+            self.connect()
+            for payload in (dict(p,model='paid'),dict(p,tools=[]),dict(p,max_completion_tokens=100000),dict(p,reasoning_effort='high'),dict(p,models=['paid'])):
+                with self.assertRaises(ValueError):app.remote(team.URL['Groq'],self.key,'POST',payload)
+            with self.assertRaises(ValueError):app.remote(team.URL['Groq'],'gsk_other','POST',p)
+            network.assert_not_called()
+    def test_large_project_rejected_before_network(self):
+        self.connect()
+        with patch.object(app,'remote') as remote:
+            with self.assertRaisesRegex(ValueError,'ngân sách'):team.request('Groq','test',{'files':{'x':'x'*8000}},remote)
+            remote.assert_not_called()
+    def test_quota_daily_attempts_and_token_cap(self):
+        self.connect()
+        p=self.payload()
+        with patch.object(team,'GROQ_RPD',2),patch.object(app,'free_usage_day',return_value=('2026-12-24',3600)),patch.object(app,'urlopen',side_effect=lambda *a,**k:io.BytesIO(b'{}')) as network:
+            for _ in range(2):app.remote(team.URL['Groq'],self.key,'POST',p)
+            with self.assertRaises(app.RemoteError) as err:app.remote(team.URL['Groq'],self.key,'POST',p)
+            self.assertEqual(err.exception.code,'groq_daily_limit')
+            self.assertEqual(network.call_count,2)
+        with patch.object(app,'free_usage_day',return_value=('2026-12-25',3600)),patch.object(team,'GROQ_TPD',1500):
+            app.reserve_groq_request(1000)
+            with self.assertRaises(app.RemoteError) as err:app.reserve_groq_request(1000)
+            self.assertEqual(err.exception.code,'groq_daily_limit')
+    def test_rolling_token_limit_and_reset(self):
+        with patch.object(app.time,'time',return_value=1000):
+            app.reserve_groq_request(5000)
+            with self.assertRaises(app.RemoteError) as err:app.reserve_groq_request(4000)
+            self.assertEqual(err.exception.code,'groq_minute_limit')
+        with patch.object(app.time,'time',return_value=1061):
+            app.reserve_groq_request(4000)
+    def test_team_defaults_and_all_17_roles(self):
+        self.connect()
+        p=app.new_project('Team','Build',21,use_team=True,demo=False)
+        self.assertEqual(set(p['team']['assignments'].values()),{'Groq'})
+        p['status']='queued';app.save(p)
+        for _ in range(21):
+            current=app.load(p['id'])
+            out=team.simulate_hierarchy(current['team'])
+            with patch.object(team,'request',return_value=(out,7)) as req:
+                app.run_one(p['id'])
+                self.assertEqual(req.call_args.args[0],'Groq')
+        p=app.load(p['id'])
+        self.assertEqual((p['status'],p['steps'],p['tokens']),('done',21,147))
+        self.assertEqual(len({x['position'] for x in p['team']['history']}),17)
+    def test_solo_defaults_and_paid_rejected(self):
+        self.connect()
+        solo=app.new_project('Solo','Build',3,demo=False)
+        self.assertEqual(solo['provider'],'Groq')
+        with patch.object(team,'request',return_value=({'summary':'ok','next':'','done':True,'files':[]},10)) as req:
+            app.ai_step(solo)
+            self.assertEqual(req.call_args.args[0],'Groq')
+        with self.assertRaises(ValueError):app.new_project('Paid','Build',3,demo=False,provider='OpenAI')
+        self.assertEqual(app.new_project('Alternative','Build',3,demo=False,provider='OpenRouter')['provider'],'OpenRouter')
+    def test_checkpoint_kept_at_daily_and_minute_limit(self):
+        for code in ('groq_daily_limit','groq_minute_limit'):
+            p=app.new_project('Solo','Build',3,demo=False)
+            p.update(status='queued',files={'x.txt':'original'},steps=1)
+            app.save(p)
+            def fail(p):raise app.RemoteError(429,code,61)
+            app.run_one(p['id'],fail)
+            p=app.load(p['id'])
+            self.assertEqual((p['status'],p['steps'],p['files'],p['failures']),('retry',1,{'x.txt':'original'},0))
+            self.assertGreater(p['retry_at'],0)
+    def test_incomplete_response_does_not_write_code(self):
+        self.connect()
+        p=app.new_project('Solo','Build',3,demo=False);p.update(status='queued',files={'x.txt':'original'},steps=1)
+        app.save(p)
+        with patch.object(app,'remote',return_value={'choices':[{'finish_reason':'length','message':{'content':'{"files": []}'}}]}):
+            app.run_one(p['id'])
+        p=app.load(p['id'])
+        self.assertEqual((p['status'],p['steps'],p['files']),('error',1,{'x.txt':'original'}))

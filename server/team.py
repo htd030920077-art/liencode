@@ -17,14 +17,23 @@ ROLES = {
 }
 FREE_PROVIDER='OpenRouter'
 FREE_MODEL='qwen/qwen3.8-27b:free'
+GROQ_PROVIDER='Groq'
+GROQ_MODEL='qwen/qwen3.8-27b'
+GROQ_RPM=10
+GROQ_RPD=100
+GROQ_TPM=8000
+GROQ_TPD=200000
+FREE_PROVIDERS={FREE_PROVIDER,GROQ_PROVIDER}
+DEFAULT_FREE_PROVIDER=GROQ_PROVIDER
 PAID_API_ALLOWED=os.getenv('LIENCODE_ALLOW_PAID_API')=='1'
 LEGACY_PROVIDERS={'OpenAI','Claude','DeepSeek','Qwen'}
-NAMES={'OpenAI':'OPENAI','Claude':'ANTHROPIC','DeepSeek':'DEEPSEEK','Qwen':'QWEN','OpenRouter':'OPENROUTER'}
+NAMES={'OpenAI':'OPENAI','Claude':'ANTHROPIC','DeepSeek':'DEEPSEEK','Qwen':'QWEN','OpenRouter':'OPENROUTER','Groq':'GROQ'}
 URL={'OpenAI':'https://api.openai.com/v1/responses',
      'Claude':'https://api.anthropic.com/v1/messages',
      'DeepSeek':'https://api.deepseek.com/chat/completions',
      'Qwen':'https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions',
-     'OpenRouter':'https://openrouter.ai/api/v1/chat/completions'}
+     'OpenRouter':'https://openrouter.ai/api/v1/chat/completions',
+     'Groq':'https://api.groq.com/openai/v1/chat/completions'}
 
 STORED = {}
 
@@ -36,32 +45,69 @@ def check_model(name,model):
     if name==FREE_PROVIDER and not free_model(model):
         raise ValueError('OpenRouter chỉ chấp nhận ID model kết thúc bằng :free (ví dụ '+FREE_MODEL+').')
 
-def check_allowed(providers):
-    if not PAID_API_ALLOWED and set(providers)-{FREE_PROVIDER}:
-        raise ValueError('Máy chủ chỉ cho phép API miễn phí OpenRouter. Các khóa trả phí vẫn được lưu nhưng không được gọi.')
+    if name==GROQ_PROVIDER and model!=GROQ_MODEL:
+        raise ValueError('Groq chỉ cho phép Qwen '+GROQ_MODEL+'.')
 
-def free_assignments():
-    return dict.fromkeys(POSITIONS,FREE_PROVIDER)
+def check_allowed(providers):
+    providers=set(providers)
+    if providers-set(NAMES): raise ValueError('Nhà cung cấp không hợp lệ.')
+    if not PAID_API_ALLOWED and providers-FREE_PROVIDERS:
+        raise ValueError('Máy chủ chỉ cho phép Groq Free hoặc OpenRouter :free. Các khóa trả phí vẫn được lưu nhưng không được gọi.')
+
+def free_assignments(provider=DEFAULT_FREE_PROVIDER):
+    if provider not in FREE_PROVIDERS: raise ValueError('Chọn nhà cung cấp miễn phí.')
+    return dict.fromkeys(POSITIONS,provider)
 
 def settings(name):
     if name in STORED:
         return tuple(STORED[name])
     prefix=NAMES[name]
     key,model=tuple(os.getenv(prefix+s,'').strip() for s in ('_API_KEY','_MODEL'))
+    if name==GROQ_PROVIDER:
+        # Environment keys are disabled without explicit Free-plan attestation.
+        if os.getenv('GROQ_FREE_PLAN_CONFIRMED')!='1': return '',GROQ_MODEL
+        return key,model or GROQ_MODEL
     return key,model or (FREE_MODEL if name==FREE_PROVIDER and key else '')
 
 def available():
-    return {n:bool(k and m and (n!=FREE_PROVIDER or free_model(m))) for n in NAMES for k,m in [settings(n)]}
+    return {n:bool(k and m and (n!=FREE_PROVIDER or free_model(m)) and (n!=GROQ_PROVIDER or (m==GROQ_MODEL and k.startswith("gsk_")))) for n in NAMES for k,m in [settings(n)]}
 
 def metadata(demo):
-    return {'roles':ROLES,'providers':available(),'demo':demo,'positions':POSITIONS,'defaults':DEFAULTS,'free_defaults':free_assignments(),'free_provider':FREE_PROVIDER,'free_model':FREE_MODEL,'paid_allowed':PAID_API_ALLOWED}
+    return {'roles':ROLES,'providers':available(),'demo':demo,'positions':POSITIONS,'defaults':DEFAULTS,'free_defaults':free_assignments(),'free_provider':DEFAULT_FREE_PROVIDER,'free_model':FREE_MODEL,'free_providers':sorted(FREE_PROVIDERS),'groq_model':GROQ_MODEL,'groq_limits':{'rpm':GROQ_RPM,'rpd':GROQ_RPD,'tpm':GROQ_TPM,'tpd':GROQ_TPD},'paid_allowed':PAID_API_ALLOWED}
+
+def groq_prompt_budget(messages):
+    # Conservative reservation using UTF-8 bytes rather than exact tokenizer counts.
+    # Include chat-template margin; never silently omit source files.
+    if not isinstance(messages,list) or len(messages)!=2 or any(
+        not isinstance(m,dict) or set(m)!={'role','content'} or
+        m['role']!=role or not isinstance(m['content'],str)
+        for m,role in zip(messages,('system','user'))):
+        raise ValueError('Groq: chỉ cho phép hai tin nhắn văn bản.')
+    return sum(len(m['content'].encode('utf-8')) for m in messages)+256
+
+def groq_reservation(payload):
+    allowed={'model','messages','max_completion_tokens','response_format','reasoning_effort'}
+    if not isinstance(payload,dict) or set(payload)!=allowed:
+        raise ValueError('Groq: yêu cầu không đáp ứng chính sách Free.')
+    check_model(GROQ_PROVIDER,payload['model'])
+    n=payload['max_completion_tokens']
+    if type(n)!=int or not 1<=n<=2500 or payload['response_format']!={'type':'json_object'} or payload['reasoning_effort']!='none':
+        raise ValueError('Groq: cấu hình phản hồi không hợp lệ.')
+    amount=groq_prompt_budget(payload['messages'])+n
+    if amount>GROQ_TPM:
+        raise ValueError('Groq Free: mã và yêu cầu vượt ngân sách token mỗi phút. Hãy chia dự án nhỏ hơn; điểm lưu không mất.')
+    return amount
 
 def request(name,system,context,remote):
     check_allowed({name})
     key,model=settings(name)
     check_model(name,model)
     if not key or not model: raise ValueError('Thiếu cấu hình '+name)
-    msg=json.dumps(context,ensure_ascii=False)
+    if name==GROQ_PROVIDER and isinstance(context.get('history'),list):
+        # Full history remains in the durable checkpoint; use recent concise handoffs.
+        context=dict(context)
+        context['history']=[dict(h,summary=h.get('summary','')[:220],task=h.get('task','')[:160]) for h in context['history'][-3:]]
+    msg=json.dumps(context,ensure_ascii=False,separators=(',',':'))
     payload={'model':model}
     if name=='OpenAI':
         payload.update(instructions=system,input=msg,max_output_tokens=5000,store=False)
@@ -73,6 +119,14 @@ def request(name,system,context,remote):
         # Two independent restrictions: explicit :free model and zero price ceilings.
         # No fallback model array or paid provider fallback, no tools/plugins.
         payload['provider']={'allow_fallbacks':False,'max_price':{'prompt':0,'completion':0,'request':0,'image':0}}
+    if name==GROQ_PROVIDER:
+        payload.pop('max_tokens',None)
+        amount=groq_prompt_budget(payload['messages'])
+        maximum=min(2500,GROQ_TPM-amount)
+        if maximum<1024:
+            raise ValueError('Groq Free: không đủ ngân sách cho mã hiện tại. Chia dự án nhỏ hơn; giữ nguyên điểm lưu.')
+        payload.update(max_completion_tokens=maximum,response_format={'type':'json_object'},reasoning_effort='none')
+        groq_reservation(payload)
     r=remote(URL[name],key,'POST',payload)
     usage=r.get('usage') or {}
     if name=='OpenAI':

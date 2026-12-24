@@ -75,8 +75,8 @@ class OpenRouterFree(unittest.TestCase):
             remote.assert_not_called()
 
     def test_free_team_and_solo_defaults(self):
-        group=app.new_project('Team','Build',21,use_team=True,demo=False)
-        solo=app.new_project('Solo','Build',3,demo=False)
+        group=app.new_project('Team','Build',21,use_team=True,demo=False,assignments=team.free_assignments('OpenRouter'))
+        solo=app.new_project('Solo','Build',3,demo=False,provider='OpenRouter')
         self.assertEqual(set(group['team']['assignments'].values()),{'OpenRouter'})
         self.assertEqual(len(group['team']['assignments']),17)
         self.assertEqual(solo['provider'],'OpenRouter')
@@ -88,7 +88,7 @@ class OpenRouterFree(unittest.TestCase):
 
     def test_21_steps_all_17_positions_use_openrouter(self):
         self.connect()
-        p=app.new_project('Free team','Build',21,use_team=True,demo=False)
+        p=app.new_project('Free team','Build',21,use_team=True,demo=False,assignments=team.free_assignments('OpenRouter'))
         p['status']='queued';app.save(p)
         for _ in range(21):
             current=app.load(p['id'])

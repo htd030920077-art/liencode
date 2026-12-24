@@ -19,7 +19,7 @@ class Group(unittest.TestCase):
             self.assertEqual((p['status'],len(p['team']['history']),p['tokens']),('done',14,0))
             self.assertEqual(len({r['label'] for r in p['team']['history'][1:-1]}),12)
     def test_adapters(self):
-        with patch.object(team,'PAID_API_ALLOWED',True),patch.dict(os.environ,{**{v+k:'fixture' for v in team.NAMES.values() for k in ('_API_KEY','_MODEL')},'OPENROUTER_MODEL':team.FREE_MODEL}):
+        with patch.object(team,'PAID_API_ALLOWED',True),patch.dict(os.environ,{**{v+k:'fixture' for v in team.NAMES.values() for k in ('_API_KEY','_MODEL')},'OPENROUTER_MODEL':team.FREE_MODEL,'GROQ_API_KEY':'gsk_fixture','GROQ_MODEL':team.GROQ_MODEL,'GROQ_FREE_PLAN_CONFIRMED':'1'}):
             def fake(url,key,method,payload):
                 raw=json.dumps({'summary':'OK','files':[]})
                 if url==team.URL['OpenAI']:return dict(status='completed',output=[dict(type='message',content=[dict(type='output_text',text=raw)])])

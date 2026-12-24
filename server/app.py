@@ -74,7 +74,8 @@ def load_vault():
         if row: team.STORED=vault.decrypt(row[0],config_secret())
 
 def provider_info():
-    return {n:{"configured":bool(k and m and (n!=team.FREE_PROVIDER or team.free_model(m))),"model":m,"has_key":bool(k),"stored":n in team.STORED}
+    available=team.available()
+    return {n:{"configured":available[n],"model":m,"has_key":bool(k),"stored":n in team.STORED}
             for n in team.NAMES for k,m in [team.settings(n)]}
 
 def save_provider(data):
@@ -91,6 +92,10 @@ def save_provider(data):
             key=data.get("key","")
             newkey=vault.validate_key(key) if key else old
             if not newkey: raise ValueError("Nhập API key.")
+            if name==team.GROQ_PROVIDER:
+                if data.get("free_confirmed") is not True:
+                    raise ValueError("Xác nhận tài khoản Groq đang ở gói Free, không bật thanh toán.")
+                if not newkey.startswith("gsk_"): raise ValueError("Groq API Key phải bắt đầu bằng gsk_.")
             model=vault.validate_model(data.get("model"))
             team.check_model(name,model)
             state[name]=[newkey,model]
@@ -101,7 +106,7 @@ def save_provider(data):
         team.STORED=state
         return provider_info()
 
-def new_project(name, goal, steps, repo="", use_team=False, demo=None, assignments=None):
+def new_project(name, goal, steps, repo="", use_team=False, demo=None, assignments=None, provider=None):
     name,goal,repo = name.strip(),goal.strip(),repo.strip()
     if not name or not goal or len(name)>100 or len(goal)>10000: raise ValueError("Tên hoặc yêu cầu không hợp lệ.")
     if not 1<=steps<=30: raise ValueError("Chọn từ 1 đến 30 lượt AI.")
@@ -116,7 +121,11 @@ def new_project(name, goal, steps, repo="", use_team=False, demo=None, assignmen
             assignments=team.free_assignments() if assignments is None else assignments
             team.check_allowed(team.validate_assignments(assignments).values())
         else:
-            p["provider"]=team.FREE_PROVIDER
+            provider=team.DEFAULT_FREE_PROVIDER if provider is None else provider
+            if not isinstance(provider,str) or provider not in team.FREE_PROVIDERS:
+                raise ValueError("Chọn Groq Free hoặc OpenRouter :free.")
+            team.check_allowed({provider})
+            p["provider"]=provider
     if use_team: p["team"]=team.initial(demo,assignments)
     if demo and repo: raise ValueError("Bản mô phỏng chỉ hỗ trợ dự án trống.")
     if repo: import_repo(p)
@@ -143,6 +152,25 @@ def reserve_free_request():
         q+="ON CONFLICT(day) DO UPDATE SET calls=liencode_free_usage.calls+1 WHERE liencode_free_usage.calls<"+str(FREE_DAILY_LIMIT)+" RETURNING calls"
         if not c.execute(q,(day,)).fetchone(): raise RemoteError(429,"free_daily_limit",retry)
 
+def reserve_groq_request(amount):
+    # One shared durable quota, including unsuccessful attempts, across all projects.
+    # Rolling 60-second window and UTC day; upstream account-wide limits also apply.
+    if type(amount)!=int or not 1<=amount<=team.GROQ_TPM:
+        raise ValueError("Groq: ngân sách token không hợp lệ.")
+    day,retry=free_usage_day()
+    now=time.time()
+    ph="%s" if PG else "?"
+    with LOCK,db() as c:
+        c.execute("CREATE TABLE IF NOT EXISTS liencode_groq_usage (day TEXT NOT NULL, at DOUBLE PRECISION NOT NULL, tokens INTEGER NOT NULL)")
+        c.execute("DELETE FROM liencode_groq_usage WHERE at<"+ph,(now-172800,))
+        calls,tokens=c.execute("SELECT COUNT(*),COALESCE(SUM(tokens),0) FROM liencode_groq_usage WHERE day="+ph,(day,)).fetchone()
+        if calls>=team.GROQ_RPD or tokens+amount>team.GROQ_TPD:
+            raise RemoteError(429,"groq_daily_limit",retry)
+        calls,tokens=c.execute("SELECT COUNT(*),COALESCE(SUM(tokens),0) FROM liencode_groq_usage WHERE at>"+ph,(now-60,)).fetchone()
+        if calls>=team.GROQ_RPM or tokens+amount>team.GROQ_TPM:
+            raise RemoteError(429,"groq_minute_limit",61)
+        c.execute("INSERT INTO liencode_groq_usage(day,at,tokens) VALUES ("+",".join([ph]*3)+")",(day,now,amount))
+
 def required_providers(p):
     return team.required(p["team"]) if "team" in p else {p.get("provider","OpenAI")}
 
@@ -158,6 +186,12 @@ def remote(url, key, method="GET", data=None, github=False):
             if method!="POST" or data.get("provider")!=guard or any(x in data for x in ("models","route","tools","plugins")):
                 raise ValueError("OpenRouter: yêu cầu không đáp ứng chính sách miễn phí.")
             reserve_free_request()
+        elif name==team.GROQ_PROVIDER:
+            # The stored key indicates explicit Free-plan confirmation when saved.
+            # Groq offers no per-request zero-price ceiling; never use another key.
+            if method!="POST" or key!=team.settings(name)[0] or not key.startswith("gsk_"):
+                raise ValueError("Groq: chưa có khóa Free đã xác nhận.")
+            reserve_groq_request(team.groq_reservation(data))
     headers={"Authorization":"Bearer "+key,"Content-Type":"application/json","User-Agent":"LienCode/1.0"}
     if url==team.URL["Claude"]:
         del headers["Authorization"]
@@ -226,7 +260,7 @@ def ai_step(p):
             "Mark done only when the requested source work is actually complete; execution is not available.")
     context={k:p[k] for k in ("goal","summary","next","files","blocked","steps","limit")}
     provider=p.get("provider","OpenAI")
-    if provider==team.FREE_PROVIDER:
+    if provider in team.FREE_PROVIDERS:
         return team.request(provider,system,context,remote)
     key,model=team.settings("OpenAI")
     if not key or not model: raise ValueError("Hãy kết nối OpenAI trong mục Kết nối AI.")
@@ -275,13 +309,16 @@ def run_one(pid, step_func=None):
             if isinstance(e,RemoteError) and (e.status==429 or e.status>=500):
                 p["retry_at"]=int(time.time())+max(e.retry,60*2**p["failures"])
             if p["status"]!="paused":
-                if isinstance(e,RemoteError) and e.code=="free_daily_limit":
+                if isinstance(e,RemoteError) and e.code in ("free_daily_limit","groq_daily_limit","groq_minute_limit"):
                     p["status"]="retry"; p["retry_at"]=int(time.time())+e.retry
                     p["failures"]=0
                 elif isinstance(e,RemoteError) and (e.status==429 and e.code not in ("insufficient_quota","billing_hard_limit_reached") or e.status>=500) and p["failures"]<4:
                     p["status"]="retry"; p["retry_at"]=int(time.time())+max(e.retry,60*2**p["failures"])
                 else: p["status"]="error"
-            log(p,"Đã dùng hết 50 lượt OpenRouter miễn phí trong ngày UTC; chờ sang ngày mới, giữ nguyên điểm lưu." if isinstance(e,RemoteError) and e.code=="free_daily_limit" else str(e) if isinstance(e,(RemoteError,ValueError)) else "Lỗi nội bộ; điểm lưu được giữ nguyên."); save(p)
+            messages={"free_daily_limit":"Đã hết 50 lượt OpenRouter trong ngày UTC; chờ sang ngày mới, giữ nguyên điểm lưu.",
+                      "groq_daily_limit":"Đã hết ngân sách Groq Free ngày UTC; chờ sang ngày mới, giữ nguyên điểm lưu.",
+                      "groq_minute_limit":"Chạm ngân sách mỗi phút Groq Free; tự chờ rồi tiếp tục, giữ nguyên điểm lưu."}
+            log(p,messages.get(e.code,str(e)) if isinstance(e,RemoteError) else str(e) if isinstance(e,ValueError) else "Lỗi nội bộ; điểm lưu được giữ nguyên."); save(p)
 
 def worker():
     while True:
@@ -348,7 +385,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not isinstance(demo,bool): raise ValueError("Chế độ không hợp lệ.")
                     use_team=data.get("team") is True
                     assignments=data.get("assignments",team.DEFAULTS if demo else team.free_assignments()) if use_team else None
-                    p=new_project(str(data.get("name","")),str(data.get("goal","")),int(data.get("limit",6)),str(data.get("repo","")),use_team,demo,assignments)
+                    p=new_project(str(data.get("name","")),str(data.get("goal","")),int(data.get("limit",6)),str(data.get("repo","")),use_team,demo,assignments,data.get("provider"))
                     return self.send_data(201,p)
                 return self.send_data(200,[{k:v for k,v in p.items() if k not in ("files","blocked","team")} for p in all_projects()])
             m=re.fullmatch(r"/api/projects/([a-f0-9]{32})(?:/(start|pause|extend|publish))?",path)

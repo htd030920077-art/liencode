@@ -19,7 +19,7 @@ $("loginForm").addEventListener("submit",async e=>{e.preventDefault();key=$("pas
 $("logout").onclick=()=>{$("providerForm").reset();show("connections",false);epoch++;key="";sessionStorage.removeItem("liencode_auth");selected="";project=null;show("login",true);show("workspace",false);show("logout",false);notice("");};
 $("newBtn").onclick=()=>show("create",true);$("cancel").onclick=()=>show("create",false);
 $("createForm").addEventListener("submit",async e=>{e.preventDefault();if(busy)return;busy=true;notice("Đang tạo dự án…");try{
- const p=await api("/projects",{team:$("mode").value==="team",demo:$("runMode").value==="demo",assignments:getAssignments(),name:$("name").value,goal:$("goal").value,repo:$("repo").value,limit:Number($("limit").value)});
+ const p=await api("/projects",{team:$("mode").value==="team",demo:$("runMode").value==="demo",assignments:getAssignments(),provider:$("soloProvider").value,name:$("name").value,goal:$("goal").value,repo:$("repo").value,limit:Number($("limit").value)});
  selected=p.id;epoch++;e.target.reset();initAssignments();modeHint();show("create",false);notice("Đã tạo dự án.");
  }catch(e){notice(e.message,true);}finally{busy=false;await refresh();}});
 let refreshing=false;
@@ -57,7 +57,7 @@ function render(p){
 function renderFile(){const contents=project?.files[$("files").value]??"Chưa có mã nguồn";if($("code").textContent!==contents)$("code").textContent=contents;}
 $("files").onchange=renderFile;
 async function action(name){if(!selected||busy||project?.id!==selected)return;
- if(name==="start"&&!isDemo(project)&&!confirm("Cho phép gửi yêu cầu, mã nguồn và báo cáo tới "+needed(project).join(", ")+"? "+(needed(project).every(n=>n==='OpenRouter')?'Chỉ model :free, không chuyển trả phí.':'API có thể tính phí.')+" Xác nhận bắt đầu."))return;
+ if(name==="start"&&!isDemo(project)&&!confirm("Cho phép gửi yêu cầu, mã nguồn và báo cáo tới "+needed(project).join(", ")+"? "+(needed(project).every(isFree)?'Chỉ API miễn phí; nếu dùng Groq, xác nhận tài khoản vẫn ở gói Free. Không tự chuyển trả phí.':'API có thể tính phí.')+" Xác nhận bắt đầu."))return;
  busy=true;notice("Đang xử lý…");try{project=await api("/projects/"+selected+"/"+name,name==="start"&&!isDemo(project)?{authorize_api:true}:{});render(project);notice(name==="publish"?"Đã đăng nhánh GitHub.":"Đã lưu trạng thái.");}catch(e){notice(e.message,true);}finally{busy=false;await refresh();}}
 for(const name of ["start","pause","extend"])$(name).onclick=()=>action(name);
 $("publish").onclick=()=>{if(confirm("Đăng toàn bộ tệp đã thay đổi lên NHÁNH MỚI của kho "+project.repo+"? Hãy rà soát mã trước khi đăng."))action("publish");};
@@ -72,21 +72,24 @@ function row(parent,title,detail){
 }
 
 const legacyProviders=['OpenAI','DeepSeek','Claude','Qwen'];
-const providers=[...legacyProviders,'OpenRouter'];
-const providerLinks={OpenAI:'https://platform.openai.com/api-keys',DeepSeek:'https://platform.deepseek.com/api_keys',Claude:'https://console.anthropic.com/settings/keys',Qwen:'https://modelstudio.console.alibabacloud.com/ap-southeast-1/settings/api-key',OpenRouter:'https://openrouter.ai/settings/keys'};
+const providers=['Groq','OpenRouter',...legacyProviders];
+const providerLinks={Groq:'https://console.groq.com/keys',OpenAI:'https://platform.openai.com/api-keys',DeepSeek:'https://platform.deepseek.com/api_keys',Claude:'https://console.anthropic.com/settings/keys',Qwen:'https://modelstudio.console.alibabacloud.com/ap-southeast-1/settings/api-key',OpenRouter:'https://openrouter.ai/settings/keys'};
 function isDemo(p){return p.demo??p.team?.demo??config.demo;}
 function needed(p){return p.team?.version===2?[...new Set(Object.values(p.team.assignments))]:p.team?legacyProviders:[p.provider||'OpenAI'];}
-function paidBlocked(p){return !config.team?.paid_allowed&&needed(p).some(n=>n!=='OpenRouter');}
+function isFree(n){return (config.team?.free_providers||['Groq','OpenRouter']).includes(n);}
+function paidBlocked(p){return !config.team?.paid_allowed&&needed(p).some(n=>!isFree(n));}
 function missing(p){return needed(p).filter(n=>!config.connections[n]?.configured);}
 function renderProviders(){
  $('connectionSummary').textContent=providers.filter(n=>config.connections[n]?.configured).length+' / '+providers.length+' nhà cung cấp đã nhập cấu hình';
  const n=$('provider').value,c=config.connections[n]||{};
  $('providerState').textContent=c.configured?'Đã lưu cấu hình · chưa kiểm tra hạn mức':'Chưa đủ khóa và model';
- const free=n==='OpenRouter';
+ const free=isFree(n),groq=n==='Groq';
+ show('groqConfirmation',groq);$('groqFreeConfirmed').checked=false;
+ $('providerModel').readOnly=groq;
  show('freePolicy',free||!config.team?.paid_allowed);
- $('freePolicy').textContent=free?'Ưu tiên Qwen. Chỉ ID :free, giá tối đa 0 USD, không tự chuyển sang model trả phí. Tối đa 50 yêu cầu/ngày UTC cho LienCode.':'Khóa vẫn lưu được, nhưng máy chủ đang chặn gọi nhà cung cấp trả phí.';
+ $('freePolicy').textContent=groq?'Qwen 3.8 27B · 100 lượt/ngày, 10 lượt/phút, 8.000 token/phút và 200.000 token/ngày (ngân sách dự phòng). Không có model dự phòng trả phí. Chỉ miễn phí khi tài khoản Groq vẫn ở gói Free.':free?'Ưu tiên Qwen. Chỉ ID :free, giá tối đa 0 USD, không tự chuyển sang model trả phí. Tối đa 50 yêu cầu/ngày UTC cho LienCode.':'Khóa vẫn lưu được, nhưng máy chủ đang chặn gọi nhà cung cấp trả phí.';
  $('providerKey').placeholder=c.has_key?'Để trống để giữ khóa hiện có':'Nhập API Key';
- $('providerModel').value=c.model||(free?config.team.free_model:'');
+ $('providerModel').value=groq?config.team.groq_model:c.model||(free?config.team.free_model:'');
  $('providerLink').href=providerLinks[n];$('removeProvider').disabled=!c.has_key;
 }
 $('toggleConnections').onclick=()=>{const open=$('connections').classList.contains('hidden');show('connections',open);$('toggleConnections').setAttribute('aria-expanded',String(open));if(open)renderProviders();};
@@ -96,7 +99,7 @@ async function updateProvider(remove){
  if(remove&&!confirm('Gỡ khóa và model đã lưu của '+$('provider').value+'?'))return;
  busy=true;
  try{
-   const payload={provider:$('provider').value,remove,model:$('providerModel').value.trim(),key:$('providerKey').value.trim()};
+   const payload={provider:$('provider').value,remove,model:$('providerModel').value.trim(),free_confirmed:$('groqFreeConfirmed').checked,key:$('providerKey').value.trim()};
    config.connections=await api('/providers',payload);
    for(const n of providers)config.team.providers[n]=config.connections[n].configured;
    $('providerKey').value='';renderProviders();roster();notice(remove?'Đã gỡ kết nối.':'Đã lưu mã hóa. Chưa gọi API.');
@@ -123,11 +126,15 @@ function modeHint(){
  if(demo)$('repo').value='';
  const onlyFree=!demo&&!config.team?.paid_allowed;
  for(const x of $('assignments').querySelectorAll('select')){
-   if(onlyFree)x.value='OpenRouter';
-   x.disabled=onlyFree;
+   for(const opt of x.options)opt.disabled=onlyFree&&!isFree(opt.value);
+   if(onlyFree&&!isFree(x.value))x.value=config.team.free_provider;
+   x.disabled=false;
  }
- $('allProvider').disabled=onlyFree;$('assignAll').disabled=onlyFree;
- $('sharing').textContent=demo?(group?'Bài thử đầy đủ cần 21 lượt, không gọi API.':'Bài thử một agent cần 2 lượt.'):onlyFree?'Chỉ OpenRouter :free; ưu tiên Qwen, 50 yêu cầu/ngày UTC. Các chức vụ vẫn khác nhau nhưng dùng cùng model. Mã nguồn gửi đến OpenRouter và hãng phục vụ model.':'OpenRouter mặc định; các nhà cung cấp khác có thể tính phí.';
+ for(const opt of $('allProvider').options)opt.disabled=onlyFree&&!!opt.value&&!isFree(opt.value);
+ if(onlyFree&&!isFree($('allProvider').value))$('allProvider').value=config.team.free_provider;
+ $('allProvider').disabled=false;$('assignAll').disabled=false;
+ show('soloProviderPanel',!demo&&!group);
+ $('sharing').textContent=demo?(group?'Bài thử đầy đủ cần 21 lượt, không gọi API.':'Bài thử một agent cần 2 lượt.'):onlyFree?'Groq Free (Qwen) mặc định; có thể chọn OpenRouter :free. Hết hạn mức thì chờ, không đổi sang model trả phí. Mã nguồn được gửi tới nhà cung cấp đã chọn.':'Groq Free mặc định; các nhà cung cấp khác có thể tính phí.';
 
 }
 $('mode').onchange=()=>{$('limit').value=$('mode').value==='team'?21:6;modeHint();};
